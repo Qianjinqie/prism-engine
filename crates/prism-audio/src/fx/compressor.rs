@@ -72,7 +72,11 @@ impl MonoFx for Compressor {
         let a_att = coeff(self.attack_secs, sr);
         let a_rel = coeff(self.release_secs, sr);
         let make_gain = db_to_lin(self.makeup_db);
-        let mut env_db = -120.0_f32; // 增益缩减包络（dB），初值最小
+        // 增益缩减包络（dB，语义域为**缩减量**，不是电平；≥0，0 = 不压缩）。
+        // 初值必须是 0.0：首样本增益 = db_to_lin(-env_db) = db_to_lin(0) = 1.0（直通）。
+        // 若误用「电平」的最小值（如 -120）作初值，首样本增益会变成
+        // db_to_lin(120) = 1e6，在 t=0 处产生百万倍放大的爆音瞬态。
+        let mut env_db = 0.0_f32;
         let mut out = Vec::with_capacity(input.len());
         for &x in input {
             let level_db = lin_to_db(x.abs().max(1e-6));
@@ -170,5 +174,92 @@ mod tests {
             let back = lin_to_db(lin);
             assert!((back - db).abs() < 1e-3, "db={db} back={back}");
         }
+    }
+
+    // ---- 反向断言：钉死「增益缩减包络初值 = 0 dB 缩减」的语义，防爆音瞬态回归 ----
+
+    /// 回归锚点：默认参数下，阈下（不压缩）输入的**首样本增益必须恰为 1.0**。
+    ///
+    /// 这直接钉死 `env_db` 的初值语义：`g[0] = db_to_lin(-env_db_0)`，
+    /// 只有 `env_db_0 == 0.0` 才有 `g[0] == db_to_lin(0.0) == 1.0`。
+    /// 反证：若把初值改回 `-120.0`，`g[0]` 会变成 `db_to_lin(117.03) ≈ 7.1e5`，
+    /// 本断言随即报红。
+    #[test]
+    fn first_sample_gain_is_unity_for_unity_reduction() {
+        let sr = 8_000_u32;
+        // 0.001（≈ −60 dB）远低于阈值 − knee/2 = −23 dB ⇒ 目标缩减恒 0 dB，
+        // 包络无需起振，增益应逐样本恒为 1.0（仅受初值影响）。
+        let input = vec![0.001_f32; 64];
+        let comp = Compressor::default(); // attack_secs = 0.005
+        let out = comp.process(&input, sr);
+
+        let g0 = out[0] / input[0];
+        let want = db_to_lin(0.0);
+        assert!((want - 1.0).abs() < 1e-6, "db_to_lin(0.0) 应为 1.0，实为 {want}");
+        assert!(
+            (g0 - want).abs() < 1e-6,
+            "首样本增益应≈db_to_lin(0.0)=1.0（容差 1e-6），实为 {g0}"
+        );
+        // 无压缩 ⇒ 整段直通（包络不该从任何非零初值缓慢爬升）。
+        for (i, (&y, &x)) in out.iter().zip(input.iter()).enumerate() {
+            assert!((y - x).abs() < 1e-6, "样本 {i} 未被直通：in={x} out={y}");
+        }
+    }
+
+    /// 回归锚点：默认参数 + 满幅起播信号，t=0 处**不得出现爆音瞬态**。
+    ///
+    /// 三条独立判据：
+    /// 1. 首样本输出幅度 ≤ 输入首样本幅度 × 2；
+    /// 2. 前 1 ms 窗口内任一样本幅度 ≤ 输入峰值 × 2；
+    /// 3. 前 1 ms 窗口 RMS ≤ 输入峰值 × 2（压缩器只会衰减，不该放大）。
+    #[test]
+    fn no_onset_burst_with_default_params() {
+        let sr = 8_000_u32;
+        // 起播即满幅（cos(0) = 1），复现用户实测的 t=0 瞬态场景。
+        let input: Vec<f32> = (0..2_000).map(|i| 0.83 * (i as f32 * 0.1).cos()).collect();
+        let in_peak = input.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        let in_first = input[0].abs();
+        assert!(in_first > 0.5, "构造失败：首样本应满幅，实为 {in_first}");
+
+        let comp = Compressor::default(); // attack_secs = 0.005
+        let out = comp.process(&input, sr);
+
+        // 判据 1：首样本不得被放大。
+        let out_first = out[0].abs();
+        assert!(
+            out_first <= in_first * 2.0,
+            "t=0 处出现放大瞬态：in={in_first} out={out_first}（增益 {}）",
+            out_first / in_first
+        );
+
+        // 判据 2：前 1 ms 窗口内无幅度尖峰。
+        let win = ((sr as f32 * 0.001).round() as usize).max(1); // 8 样本
+        let out_peak_win = out[..win].iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        assert!(
+            out_peak_win <= in_peak * 2.0,
+            "前 1 ms 内出现幅度尖峰：in_peak={in_peak} out_peak={out_peak_win}"
+        );
+
+        // 判据 3：前 1 ms 窗口 RMS 不得明显高于输入峰值（压缩器只衰减）。
+        let rms_win = (out[..win].iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
+        assert!(
+            rms_win <= in_peak * 2.0,
+            "前 1 ms 内 RMS 尖峰：in_peak={in_peak} rms={rms_win}"
+        );
+    }
+
+    /// 回归锚点：默认参数下全段输出无「百万倍放大」级别的样本（上界双向钳制）。
+    #[test]
+    fn output_stays_bounded_by_input_peak() {
+        let sr = 48_000_u32;
+        let input: Vec<f32> = (0..4_800).map(|i| 0.9 * (i as f32 * 0.05).cos()).collect();
+        let in_peak = input.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        let out = Compressor::default().process(&input, sr);
+        let out_peak = out.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        assert!(
+            out_peak <= in_peak * 2.0,
+            "输出峰值异常放大：in_peak={in_peak} out_peak={out_peak}"
+        );
+        assert!(out.iter().all(|x| x.is_finite()), "输出不应含 Inf/NaN");
     }
 }
