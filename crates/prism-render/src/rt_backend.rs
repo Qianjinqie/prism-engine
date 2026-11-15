@@ -288,6 +288,27 @@ impl GpuDevice for RtBackend {
 /// `translate_scene` 与 `movie.rs` 的 rt 波前路径共用本函数，保证「同一份
 /// DSL 灯声明，两条出片路径用同一组 `prism_rt::Light`」——旧缺陷正是两路
 /// 各写一份硬编码灯，导致 rt 路径少乘 π、`cos_theta_max` 也不一致。
+///
+/// # 强度口径：`intensity` 是**辐亮度标度**，不是总功率（V3.1.2 定型）
+///
+/// 所有灯型统一 `radiance = color × intensity × π`（[`RT_INTENSITY_TO_RADIANCE`]）。
+/// 对位置灯（`Sphere` / `Rect`）这意味着 `intensity` 描述的是**出射辐亮度**，
+/// 与方向光的辐亮度同口径：同一 `intensity` 下"入射到表面上的辐照度"才是
+/// 可比的量。
+///
+/// 面光的辐照度与功率由此**推导**（不是另乘系数）：
+///
+/// ```text
+/// E(p) ≈ L · A · cosθ_s · cosθ_l / d²          （A = 4|e_u×e_v|，半边语义）
+/// M    = π · L                                  （朗伯辐出度，单面）
+/// P    = 2 · M · A = 2·π·L·A                    （双面总功率，见 Light::rect_power）
+/// ```
+///
+/// 因此 `intensity` 保持不变时：面积 ×4 ⇒ 辐照度 ×4（功率 ×4），距离 ×2 ⇒
+/// 辐照度 ÷4，`intensity` ×k ⇒ 全部线性 ×k。V3.1.2 之前 `prism_rt::light`
+/// 按 ±½·edge 采样却按半边算面积（见 `prism_rt::light::rect_area` 文档），
+/// 使 DSL 声明 2.4 m 见方面板时实际只发 1.2 m 见方的光 —— 本函数现在在入口
+/// **显式算一次面积并跳过退化面板**，把口径钉在翻译边界上。
 pub fn translate_lights(req_lights: &[LightReq]) -> Vec<Light> {
     let mut out: Vec<Light> = Vec::with_capacity(req_lights.len());
     for l in req_lights {
@@ -325,6 +346,13 @@ pub fn translate_lights(req_lights: &[LightReq]) -> Vec<Light> {
             }
             LightKindReq::Rect { center, edge_u, edge_v } => {
                 if !is_finite_vec(center) || !is_finite_vec(edge_u) || !is_finite_vec(edge_v) {
+                    continue;
+                }
+                // 面积口径的唯一真值：A = 4|e_u×e_v|（`edge_*` 是半边向量）。
+                // 退化面板（零长 / 共线边）没有发光面积 —— NEE 对它恒返回
+                // None，此处显式跳过，免得把"永不发光的灯"塞进求解循环。
+                let area: f32 = prism_rt::light::rect_area(edge_u, edge_v);
+                if !(area.is_finite() && area > 0.0) {
                     continue;
                 }
                 out.push(Light::Rect { center, edge_u, edge_v, radiance });

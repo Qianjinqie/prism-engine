@@ -9,6 +9,11 @@
 //! - [`Light::Rect`]：矩形面光（双面发光），**非几何**（不进 Scene 求交列表）
 //!   ——BSDF 路径不可命中 → NEE 权重恒 1。契约：若未来矩形进入求交列表，
 //!   必须同步改为 power heuristic，否则双重计数。
+//!   **几何与功率**（V3.1.2）：`edge_u/edge_v` 是**半边**向量，发光面积
+//!   `A = 4|e_u×e_v|`（[`rect_area`] 唯一真值点），双面总功率 `P = 2πLA`
+//!   （[`Light::rect_power`]）。采样域与 `pdf_A = 1/A` 必须由同一个 `A` 推出
+//!   ——旧实现按全边域采样却按半边算面积，导致 2.4 m 面板实际只发半个边长
+//!   （面积、功率、辐照度各少 4×），是「矩形面光几乎不出光」的根因。
 //! - [`Light::Ambient`]：均匀环境光，仅作为**逃逸背景**贡献（BSDF 采样路径
 //!   miss 时由积分器经 [`ambient_background`] 全额取得）；NEE 不采样
 //!   （[`sample_nee`] 返回 None）→ 无重复计数，权重语义恒 1。
@@ -50,13 +55,26 @@ pub enum Light {
         /// 出射辐亮度。
         radiance: Vec3,
     },
-    /// 矩形面光：中心 + 两正交边向量定义平行四边形，双面发光，非几何。
+    /// 矩形面光：中心 + 两**半边**向量定义平行四边形，双面发光，非几何。
+    ///
+    /// # 几何与功率契约（V3.1.2 定型）
+    ///
+    /// - 发光区 = `{ center + a·edge_u + b·edge_v : a, b ∈ [−1, 1] }`
+    ///   ⇒ 面积 `A = 4·|edge_u × edge_v|`（[`rect_area`] 是唯一真值点）；
+    /// - `radiance` 是**出射辐亮度**（与面积无关，物理上就不该除面积）；
+    /// - 面是**双面**的（两面同值），故单面辐出度 `M = π·L`、总功率
+    ///   `P = 2·π·L·A`（[`Light::rect_power`]）。
+    /// - NEE 均匀采样整块面（`±edge_u × ±edge_v`），`pdf_A = 1/A`；
+    ///   "更大更亮"是 `P ∝ A` 的结果，不需要任何额外系数。
+    ///
+    /// 声明一块 2.4 m 见方的面板：`edge_u = (1.2, 0, 0)`、`edge_v = (0, 0, 1.2)`。
+    /// DSL 侧同样按半边解释（`docs/v3.1.1-接线与语法.md` §3.1）。
     Rect {
         /// 矩形中心。
         center: Vec3,
-        /// 半宽边向量（中心到边中点的向量，即半边）。
+        /// 半边向量 U（中心 → 边中点的向量；边长 = `2·|edge_u|`）。
         edge_u: Vec3,
-        /// 另一半边向量。
+        /// 另一半边向量 V（与 `edge_u` 张成发光面）。
         edge_v: Vec3,
         /// 出射辐亮度（双面同值）。
         radiance: Vec3,
@@ -105,6 +123,61 @@ const _: () = {
 const _: () = assert!(core::mem::size_of::<Light>() == 52);
 /// 对齐 4 B（全 f32/u32）。
 const _: () = assert!(core::mem::align_of::<Light>() == 4);
+
+/// 矩形面光的发光面积（m²）：`A = 4·|edge_u × edge_v|`。
+///
+/// # 为什么是 4 倍
+///
+/// [`Light::Rect`] 的 `edge_u` / `edge_v` 是**半边**向量（中心 → 边中点），
+/// 故发光区 = `{ c + a·eu + b·ev : a, b ∈ [−1, 1] }`，是"两倍边长"的平行四边形，
+/// 面积 = `(2|eu|)·(2|ev|)·sinθ = 4·|eu × ev|`。
+///
+/// 这是本仓库**唯一**的矩形面积定义点：[`Light::rect_area`]、
+/// [`Light::rect_power`] 与 [`sample_nee`] 的 `pdf_A = 1/A` 全部走这里，
+/// 避免"采样域按全边、pdf 按半边"这类只有对拍才抓得到的口径分裂
+/// （V3.1.2 的矩形面光暗 4× 缺陷正是此式缺席所致）。
+#[inline]
+pub fn rect_area(edge_u: Vec3, edge_v: Vec3) -> f32 {
+    4.0 * edge_u.cross(&edge_v).length()
+}
+
+impl Light {
+    /// 矩形面光的发光面积（m²，`None` = 不是矩形灯）。
+    ///
+    /// 定义见 [`rect_area`]：`A = 4·|edge_u × edge_v|`（`edge_*` 为半边向量）。
+    #[inline]
+    pub fn rect_area(&self) -> Option<f32> {
+        match self {
+            Light::Rect { edge_u, edge_v, .. } => Some(rect_area(*edge_u, *edge_v)),
+            _ => None,
+        }
+    }
+
+    /// 矩形面光的**双面**总辐射功率 `P = 2·π·L·A`（`None` = 不是矩形灯）。
+    ///
+    /// # 推导
+    ///
+    /// 单面朗伯面元的出射辐出度是 `M = π·L`，故单面功率 `P₁ = π·L·A`；
+    /// [`Light::Rect`] 双面同值发光 ⇒ `P = 2·P₁ = 2·π·L·A`。
+    ///
+    /// 这个关系是 `intensity ↔ radiance` 换算的物理锚：`radiance`（辐亮度，
+    /// 与面积无关）由 [`crate::light`] 的采样消费，`power`（功率，含面积与
+    /// 双面因子）是它的派生量。两者必须由**同一个** `A` 推出——否则场景里
+    /// 声明 2.4 m 见方、实际只发一半边长的光（V3.1.2 前的缺陷）。
+    ///
+    /// 注意 `radiance` 本身**不**除面积：它是辐亮度，物理上就与面积无关；
+    /// "更大更亮"是 `P ∝ A` 的结果，不是 radiance 变化。
+    #[inline]
+    pub fn rect_power(&self) -> Option<Vec3> {
+        match self {
+            Light::Rect { edge_u, edge_v, radiance, .. } => {
+                let a: f32 = rect_area(*edge_u, *edge_v);
+                Some(*radiance * (2.0 * PI * a))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// NEE 采样结果：对着色点 `p` 采样灯光得到的一条入射辐射样本。
 #[derive(Debug, Clone, Copy)]
@@ -229,15 +302,22 @@ pub fn sample_nee(light: &Light, p: Vec3, u1: f32, u2: f32) -> Option<LightSampl
             })
         }
         Light::Rect { center, edge_u, edge_v, radiance } => {
-            // 面上均匀采样 q = c + (u1−½)e_u + (u2−½)e_v，
-            // 面积 pdf pdf_A = 1/|e_u×e_v|，换算立体角 pdf_w = pdf_A·d²/|cosθ_l|。
+            // 发光区 = { c + a·e_u + b·e_v : a, b ∈ [−1, 1] }（`edge_*` 是**半边**
+            // 向量）⇒ 面积 A = 4|e_u×e_v|，唯一真值在 [`rect_area`]。
+            // 面均匀采样 q = c + (2u₁−1)·e_u + (2u₂−1)·e_v，面积 pdf_A = 1/A，
+            // 换算立体角 pdf_w = pdf_A·d²/|cosθ_l|；双面发光 ⇒ cosθ_l 取 abs。
+            //
+            // V3.1.2：旧实现按 ±½·e（**全边**域）采样，却用 |e_u×e_v| 当面积 ⇒
+            // 声明"半边 1.2（2.4 m 见方）"实际只发 1.2 m 见方，功率与辐照度
+            // 各少 4×（用户实测「矩形面光几乎不出光」的直接来源）。采样域与
+            // pdf 里的面积必须由同一个 A 推出，这里一律走 [`rect_area`]。
             let cr = edge_u.cross(edge_v);
             let norm2 = cr.dot(&cr);
             if norm2 <= 1e-12 {
-                return None; // 退化矩形
+                return None; // 退化矩形（零长 / 共线边）：无发光面积
             }
-            let area = norm2.sqrt();
-            let q = *center + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
+            let area: f32 = rect_area(*edge_u, *edge_v);
+            let q = *center + *edge_u * (2.0 * u1 - 1.0) + *edge_v * (2.0 * u2 - 1.0);
             let to_q = q - p;
             let d2 = to_q.dot(&to_q);
             if d2 <= 1e-12 {
@@ -245,7 +325,7 @@ pub fn sample_nee(light: &Light, p: Vec3, u1: f32, u2: f32) -> Option<LightSampl
             }
             let d = d2.sqrt();
             let wi = to_q * (1.0 / d);
-            let n_l = cr * (1.0 / area);
+            let n_l = cr * (1.0 / norm2.sqrt());
             let cos_l = wi.dot(&n_l).abs(); // 双面发光
             if cos_l < 1e-6 {
                 return None; // 掠射：pdf_w 发散，样本放弃（贡献按 0 计）
@@ -407,6 +487,10 @@ mod tests {
     #[test]
     fn rect_pdf_conversion_identity() {
         // 面积↔立体角换算恒等：pdf_w·cos_l/d² == pdf_A（逐点，无 MC）。
+        // V3.1.2：`edge_*` 是半边 ⇒ A = 4|10×4| = 160（旧断言按全边写成 40，
+        // 与 `Light::Rect` 的文档语义不符；本处换成「半边面积」并把采样域的
+        // 覆盖范围也钉住，判据比旧版更强：不只看 pdf 自洽，还看采样是否
+        // 真的铺满 ±edge 区域）。
         let rect = Light::Rect {
             center: Vec3::new(0.0, 6.0, 0.0),
             edge_u: Vec3::new(10.0, 0.0, 0.0),
@@ -415,7 +499,19 @@ mod tests {
         };
         let p = Vec3::new(1.2, 0.0, -0.7);
         let n_l = rect_edge_normal(&rect);
-        let pdf_a = 1.0 / 40.0; // |10×4| = 40
+        let pdf_a = 1.0 / 160.0; // A = 4·|10×4| = 160
+        // 采样域覆盖：u1/u2 取端点附近 ⇒ |q−c| 应逼近 |edge_u| / |edge_v|。
+        let corners: [(f32, f32); 4] =
+            [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+        for (u1, u2) in corners {
+            let s = sample_nee(&rect, p, u1, u2).expect("角点样本必须存在");
+            let q = p + s.wi * s.dist;
+            let rel = q - Vec3::new(0.0, 6.0, 0.0);
+            assert!(
+                (rel.x.abs() - 10.0).abs() < 1e-3 && (rel.z.abs() - 4.0).abs() < 1e-3,
+                "角点样本必须落在 ±edge 上（半边语义）：rel={rel:?}"
+            );
+        }
         let mut checked = 0u32;
         for k in 0..256usize {
             let u1 = grid_u(k, 16);

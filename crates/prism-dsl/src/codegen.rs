@@ -2294,11 +2294,22 @@ fn build_material(b: &mut V2Builder, mat: &MaterialV2Ast, si: usize) -> Result<N
 /// 绝不静默忽略、绝不登记后丢掉。`environment` 在 `prism_rt` 是 W2 占位
 /// （不参与任何计算），因此显式拒绝并给出可用灯型建议。
 ///
-/// # 缺省（写进 docs/v3.1.1-DSL-接线.md）
+/// # 缺省（写进 docs/v3.1.1-接线与语法.md）
 ///
 /// `kind` 缺省 `directional`（向后兼容）；`direction` (1,-1,-0.5)、`color`
 /// #ffffff、`intensity` 1.0、`position` (0,2,0)、`radius` 1.0、
 /// `edge_u` (1,0,0)、`edge_v` (0,0,1)。
+///
+/// # `rect` 的 `edge_u` / `edge_v` 是**半边**向量（V3.1.2 明确定义）
+///
+/// DSL 侧不做任何隐式倍数换算，逐分量透传到 `prism_rt::Light::Rect`——那里的
+/// 语义就是**半边**（中心 → 边中点）：发光区 `{ position + a·edge_u + b·edge_v :
+/// a, b ∈ [−1, 1] }`，面积 `A = 4|edge_u × edge_v|`，双面发光，
+/// 总功率 `P = 2π·L·A`（`L = color × intensity × π`）。
+///
+/// 因此"2.4 m 见方"要写成 `edge_u(1.2,0,0) edge_v(0,0,1.2)`（边长 = `2|edge|`）。
+/// **没有 `size` 字段**：写 `size 2.4` 会按 P1002 报「非法字段」，不会被静默
+/// 折算成边长或半边——含糊的字段名比缺字段更容易埋出「暗 4×」的面光。
 fn build_light(b: &mut V2Builder, light: &LightV2Ast, si: usize) -> Result<NodeId, DslError> {
     // 先定株 kind（白名单按 kind 分流），再逐字段解析与落地。
     let mut kind: &str = "directional";
@@ -2340,7 +2351,7 @@ fn build_light(b: &mut V2Builder, light: &LightV2Ast, si: usize) -> Result<NodeI
         return Err(err_at(
             f.line,
             format!(
-                "[P1002] light 块中字段 '{}' 对 kind '{}' 非法（允许：{}）\n  建议：direction(1,-1,-0.5) color #fff4e6 intensity 3 position(0,2,0) radius 1 edge_u(1,0,0) edge_v(0,0,1)",
+                "[P1002] light 块中字段 '{}' 对 kind '{}' 非法（允许：{}）\n  建议：direction(1,-1,-0.5) color #fff4e6 intensity 3 position(0,2,0) radius 1 edge_u(1.2,0,0) edge_v(0,0,1.2)（edge_* 是半边：2.4 m 见方 = 1.2）",
                 f.name,
                 kind,
                 allowed.join(" / ")
@@ -2411,7 +2422,7 @@ fn build_light(b: &mut V2Builder, light: &LightV2Ast, si: usize) -> Result<NodeI
     if kind == "rect" && (position.is_none() || edge_u.is_none() || edge_v.is_none()) {
         return Err(err_at(
             light.line,
-            "[P1027] light kind rect 需要 position / edge_u / edge_v\n  建议：position(0,2,0) edge_u(1,0,0) edge_v(0,0,1)".to_string(),
+            "[P1027] light kind rect 需要 position / edge_u / edge_v\n  建议：position(0,3,0) edge_u(1.2,0,0) edge_v(0,0,1.2)（edge_* 是半边向量，边长 = 2|edge|；上式 = 2.4 m 见方）".to_string(),
         ));
     }
     if let Some(r) = radius {
