@@ -379,6 +379,9 @@ fn core_scene_with_attachments() -> prism_core::Scene {
     );
 
     s.attach = prism_core::SceneAttach {
+        boxes: Vec::new(), // V3.1.1：结构性缺省
+        paraboloids: Vec::new(), // V3.1.1：结构性缺省
+        planes: Vec::new(), // V3.1.1：结构性缺省
         media: vec![MediumBox::new(
             Vec3::new(-2.0, -2.0, 0.2),
             Vec3::new(2.0, 2.0, 3.0),

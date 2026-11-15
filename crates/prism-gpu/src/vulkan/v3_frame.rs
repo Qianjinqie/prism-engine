@@ -429,11 +429,13 @@ mod tests {
             },
             lights: vec![
                 LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: Vec3::new(0.0, 0.0, -1.0),
                     color: Vec3::new(1.0, 1.0, 1.0),
                     intensity: 1.0,
                 },
                 LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: Vec3::new(-0.6, -0.4, -0.7),
                     color: Vec3::new(0.3, 0.6, 1.0),
                     intensity: 0.55,
@@ -1187,11 +1189,13 @@ mod tests {
             },
             lights: vec![
                 LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: Vec3::new(0.0, 0.0, -1.0),
                     color: Vec3::new(1.0, 1.0, 1.0),
                     intensity: 1.0,
                 },
                 LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: Vec3::new(-0.6, -0.4, -0.7),
                     color: Vec3::new(0.3, 0.6, 1.0),
                     intensity: 0.55,
@@ -1505,11 +1509,13 @@ mod tests {
             },
             lights: vec![
                 LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: Vec3::new(0.0, 0.0, -1.0),
                     color: Vec3::new(1.0, 1.0, 1.0),
                     intensity: 1.0,
                 },
                 LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: Vec3::new(-0.6, -0.4, -0.7),
                     color: Vec3::new(0.3, 0.6, 1.0),
                     intensity: 0.55,

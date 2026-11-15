@@ -219,16 +219,32 @@ struct SceneModel {
     camera: Option<NodeRef>,
     /// 材质节点（S8；None = 缺省材质）。
     material: Option<NodeRef>,
-    /// 球体节点（S12 sdf kind=sphere；None = 无实体，纯背景 / 文本场景）。
-    sphere: Option<NodeRef>,
+    /// 球体节点（V3.1.1：多个 `sdf kind sphere`，各球独立球心 / 半径 /
+    /// 材质；空 = 无实体，纯背景 / 文本场景）。声明顺序即装配顺序。
+    spheres: Vec<NodeRef>,
+    /// 光源节点（V3.1.1：DSL `stage3d light`，逐盏透传方向 / 颜色 / 强度 /
+    /// 灯型；空 = 使用确定性缺省灯，见 `default_lights` 文档）。
+    lights: Vec<NodeRef>,
+    /// 新几何节点（V3.1.1：sdf kind ∈ {box, plane, paraboloid, mesh}；
+    /// 声明序即装配序，由 `assemble_geos` 逐类搬进 `SceneAttach`）。
+    geos: Vec<NodeRef>,
     /// 曲线图元节点（S12 sdf kind ∈ {cylinder, cone, torus, revolution}；
-    /// 按节点序进入 rt 场景，非空即走 CPU 波前曲线路径）。
+    /// 按节点序进入 rt 场景，非空即走 rt 波前路径）。
     curves: Vec<NodeRef>,
     /// 模拟节点（S3 约束梯度流；按节点序逐帧推进 + 粒子叠加）。
     sims: Vec<NodeRef>,
     /// sim 的场景内帧号基准：本场景在影片帧网格上的首个活跃帧号
     /// （场景内帧号 = 影片帧号 − 本值；纯函数，seek 对拍稳定）。
     sim_base_frame: u64,
+    /// 文本图层的场景内帧号基准（V3.1.1 文字层错位修复）。
+    ///
+    /// DSL 关键帧通道的时间轴以「本场景起点 0」为基准（见
+    /// `prism_dsl::codegen::build_track`），但帧循环喂进来的是全局影片时间
+    /// `t = frame / fps` 与全局帧号 `frame`。多场景串接时若不减去本场景的
+    /// 起点，第 2 个及以后场景的文字层动画相位会被整体平移 `start` 秒，
+    /// 表现为文字提前/延后出现、串到别的场景时间段。与 `sim_base_frame`
+    /// 同一套纯函数推导，保证 seek 对拍稳定。
+    text_base_frame: u64,
     /// 文本图层（S12 layer text；按节点序合成）。
     texts: Vec<NodeRef>,
     /// T0：本场景的附加能力（介质 / 网格 / 实例 / 纹理 / 毛发 / 位移槽）。
@@ -909,10 +925,13 @@ fn build_models(
             duration: scene.duration,
             camera: None,
             material: None,
-            sphere: None,
             curves: Vec::new(),
             sims: Vec::new(),
             sim_base_frame: 0,
+            text_base_frame: 0,
+            spheres: Vec::new(),
+            lights: Vec::new(),
+            geos: Vec::new(),
             texts: Vec::new(),
             attach: scene.attach.clone(),
             wiring_nodes: Vec::new(),
@@ -952,6 +971,13 @@ fn build_models(
         if !model.sims.is_empty() {
             model.sim_base_frame = scene_first_frame(&model, compile.fps, frame_count);
         }
+        // V3.1.1 文字层错位修复：文字图层的通道时间轴以「本场景起点」为 0
+        // （codegen::build_track 把 `key 0s` 建成 t=0，不加 scene.start），
+        // 故其帧号基准与 sim 同源、同算式，保证 seek 对拍稳定。单场景
+        // start=0 时本值恒为 0，与修复前逐字节一致。
+        if !model.texts.is_empty() {
+            model.text_base_frame = scene_first_frame(&model, compile.fps, frame_count);
+        }
         models.push(model);
     }
     Ok(models)
@@ -978,6 +1004,22 @@ fn classify_node(
             model.camera = Some(node_ref);
             Ok(())
         }
+        // V3.1.1：S8 辐射传输的「光源源项」分支。light 节点带 `light_kind`，
+        // material 节点带 `albedo_r`，两者互斥。装配期再拒一次 environment
+        // （底层 W2 占位），保证「声明了却没实现」不会静默通过。
+        StructureId::RadiativeTransfer if node.params.get("light_kind").is_some() => {
+            if p_str(&node.params, "light_kind") == Some("environment") {
+                return Err(RenderError::new(
+                    "R5013",
+                    format!("场景 '{}' 的 light 节点 {}", scene.name, node.id),
+                    "light kind 'environment' 在 prism_rt 是 W2 占位，不参与任何计算"
+                        .to_string(),
+                    "改用 directional / ambient / rect / sphere".to_string(),
+                ));
+            }
+            model.lights.push(node_ref);
+            Ok(())
+        }
         // S8 辐射传输：stage3d material。
         StructureId::RadiativeTransfer if node.params.get("albedo_r").is_some() => {
             if model.material.is_some() {
@@ -1001,16 +1043,14 @@ fn classify_node(
                         model.curves.push(node_ref);
                         Ok(())
                     }
+                    // V3.1.1：多球按声明顺序全部入列，不再抛 R5013。
                     "sphere" => {
-                        if model.sphere.is_some() {
-                            return Err(RenderError::new(
-                                "R5013",
-                                format!("场景 '{}' 的节点 {}", scene.name, node.id),
-                                "场景内含多个 sdf 实体，已支持子集只允许单球体".to_string(),
-                                "合并为一个 sdf 块；多实体场景请拆分为多个 scene",
-                            ));
-                        }
-                        model.sphere = Some(node_ref);
+                        model.spheres.push(node_ref);
+                        Ok(())
+                    }
+                    // V3.1.1：新几何按声明序入列，由 assemble_geos 逐类翻译。
+                    "box" | "plane" | "paraboloid" | "mesh" => {
+                        model.geos.push(node_ref);
                         Ok(())
                     }
                     other => {
@@ -1018,9 +1058,9 @@ fn classify_node(
                             "R5013",
                             format!("场景 '{}' 的 sdf 节点 {}（kind = '{other}'）", scene.name, node.id),
                             format!(
-                                "render 侧已支持的实体只有 sphere / cylinder / cone / torus / revolution；'{other}' 缺少求交实现"
+                                "render 侧未接线的 sdf kind '{other}'（无对应求交 / 翻译实现）"
                             ),
-                            "把 sdf kind 写成 sphere / cylinder / cone / torus / revolution；box 等基元待几何求交模块接入（尚未支持）",
+                            "把 sdf kind 写成 sphere / box / plane / paraboloid / mesh / cylinder / cone / torus / revolution",
                         ));
                     }
                 }
@@ -2038,6 +2078,208 @@ fn resolve_params(
 
 /// 求值场景在时刻 `t` 的一帧：3D 部分走既有 [`render_frame`]，随后按节点序
 /// 推进 sim 并叠加粒子，最后按节点序合成文本图层。
+/// DSL 未声明任何 `stage3d light` 时的确定性缺省灯（V3.1.1 文档口径）。
+///
+/// 两盏灯，**结构性缺省**（灯列表为空 ⇒ 取此集合），不是对某个输入特判，
+/// 也不按场景内容分流：
+///
+/// 1. 主光：与 V3.1 之前 render 侧硬编码的暖色方向光**同参**（`#fff4e6`、
+///    强度 3.0），保持既有明暗结构；
+/// 2. 环境光：`LightKind::Ambient`，低强度冷色。V3.1 缺省路径完全没有环境
+///    光 ⇒ rt 档逃逸射线纯黑、背光面趋于黑，与「非常暗」的投诉直接相关。
+///    补这盏灯后背景 / 背光面有合理底色，且不冲掉主光的明暗结构。
+///
+/// 缺省灯是**显式声明的灯集合**，走与其它灯完全相同的 `resolve_cpu_light`
+/// / `translate_lights` 消费链，不是帧后补光、也不是常量 ambient 垫片。
+fn default_lights() -> Vec<Light> {
+    vec![
+        Light::new(
+            Vec3::new(1.0, -1.0, -0.5).normalize(),
+            Vec3::new(1.0, 244.0 / 255.0, 230.0 / 255.0),
+            3.0,
+        ),
+        Light::with_kind(
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.55, 0.62, 0.75),
+            0.14,
+            prism_core::LightKind::Ambient,
+        ),
+    ]
+}
+
+/// 把一盏 DSL `stage3d light` 节点解析成 `prism_core::Light`（含灯型）。
+///
+/// 所有字段都由 `build_light` 落地成节点参数，这里逐项读回并做通道解算，
+/// 因而方向 / 颜色 / 强度 / 灯型均可被关键帧驱动，且改任一参数都会改出片。
+fn resolve_light(
+    node: &NodeRef,
+    channels: &BTreeMap<&str, &PropertyChannel>,
+    t: f32,
+    frame: u64,
+) -> Light {
+    let p = resolve_params(node, channels, t, frame);
+    let direction: Vec3 = Vec3::new(
+        p_f32(&p, "dir_x", 1.0),
+        p_f32(&p, "dir_y", -1.0),
+        p_f32(&p, "dir_z", -0.5),
+    );
+    let color: Vec3 = Vec3::new(
+        p_f32(&p, "color_r", 1.0),
+        p_f32(&p, "color_g", 1.0),
+        p_f32(&p, "color_b", 1.0),
+    );
+    let intensity: f32 = p_f32(&p, "intensity", 1.0);
+    let pos: Vec3 = Vec3::new(
+        p_f32(&p, "pos_x", 0.0),
+        p_f32(&p, "pos_y", 2.0),
+        p_f32(&p, "pos_z", 0.0),
+    );
+    let kind: prism_core::LightKind = match p_str(&p, "light_kind").unwrap_or("directional") {
+        "ambient" => prism_core::LightKind::Ambient,
+        "sphere" => prism_core::LightKind::Sphere {
+            center: pos,
+            radius: p_f32(&p, "radius", 1.0),
+        },
+        "rect" => prism_core::LightKind::Rect {
+            center: pos,
+            edge_u: Vec3::new(
+                p_f32(&p, "edge_u_x", 1.0),
+                p_f32(&p, "edge_u_y", 0.0),
+                p_f32(&p, "edge_u_z", 0.0),
+            ),
+            edge_v: Vec3::new(
+                p_f32(&p, "edge_v_x", 0.0),
+                p_f32(&p, "edge_v_y", 0.0),
+                p_f32(&p, "edge_v_z", 1.0),
+            ),
+        },
+        // environment 在 DSL 编译期与 classify_node 装配期双重拒绝，此处不可达。
+        _ => prism_core::LightKind::Directional,
+    };
+    Light::with_kind(direction, color, intensity, kind)
+}
+
+/// 新几何节点的三段式报错（保持 R5013 风格与修复建议）。
+fn geometry_err(model: &SceneModel, node_id: u64, kind: &str, problem: &str) -> RenderError {
+    RenderError::new(
+        "R5013",
+        format!("场景 '{}' 的 sdf 节点 {}（kind = '{}'）", model.name, node_id, kind),
+        problem.to_string(),
+        "使用已接线的 kind：sphere / box / plane / paraboloid / mesh / cylinder / cone / torus / revolution".to_string(),
+    )
+}
+
+/// V3.1.1：把 DSL 的新几何节点装配到 `SceneAttach`（声明序 = 装配序）。
+///
+/// 每个字段都从节点参数读回并落进对应的 `BoxDesc` / `PlaneDesc` /
+/// `ParaboloidDesc` / `MeshDesc`，再由 `build_geo_request` →
+/// `translate_scene`（或 rt 波前路径）真实消费；不支持的 kind 直接报错，
+/// 绝不「登记后丢掉」。
+fn assemble_geos(
+    model: &SceneModel,
+    channels: &BTreeMap<&str, &PropertyChannel>,
+    t: f32,
+    frame: u64,
+    base_material: Material,
+    attach: &mut prism_core::SceneAttach,
+) -> MovieResult<()> {
+    for g in &model.geos {
+        let p = resolve_params(g, channels, t, frame);
+        let kind: &str = p_str(&p, "kind").unwrap_or("");
+        let m: Material = Material::new(
+            Vec3::new(
+                p_f32(&p, "albedo_r", base_material.albedo.x),
+                p_f32(&p, "albedo_g", base_material.albedo.y),
+                p_f32(&p, "albedo_b", base_material.albedo.z),
+            ),
+            p_f32(&p, "roughness", base_material.roughness).clamp(0.0, 1.0),
+            p_f32(&p, "metalness", base_material.metalness).clamp(0.0, 1.0),
+        );
+        let center: Vec3 = Vec3::new(
+            p_f32(&p, "center_x", 0.0),
+            p_f32(&p, "center_y", 0.0),
+            p_f32(&p, "center_z", 0.0),
+        );
+        match kind {
+            "box" => attach.boxes.push(prism_core::BoxDesc {
+                center,
+                half_extents: Vec3::new(
+                    p_f32(&p, "half_extents_x", 1.0),
+                    p_f32(&p, "half_extents_y", 1.0),
+                    p_f32(&p, "half_extents_z", 1.0),
+                ),
+                material: m,
+            }),
+            "plane" => {
+                let he: Option<f32> = match p.get("half_extent") {
+                    Some(ParamValue::F32(v)) if v.is_finite() && *v > 0.0 => Some(*v),
+                    _ => None,
+                };
+                attach.planes.push(prism_core::PlaneDesc {
+                    point: Vec3::new(
+                        p_f32(&p, "point_x", 0.0),
+                        p_f32(&p, "point_y", -1.0),
+                        p_f32(&p, "point_z", 0.0),
+                    ),
+                    normal: Vec3::new(
+                        p_f32(&p, "normal_x", 0.0),
+                        p_f32(&p, "normal_y", 1.0),
+                        p_f32(&p, "normal_z", 0.0),
+                    ),
+                    half_extent: he,
+                    material: m,
+                });
+            }
+            "paraboloid" => attach.paraboloids.push(prism_core::ParaboloidDesc {
+                k: p_f32(&p, "k", 0.5),
+                r_max: p_f32(&p, "r_max", 2.0),
+                material: m,
+            }),
+            "mesh" => {
+                let vn: usize = match p.get("vert_n") {
+                    Some(ParamValue::U32(n)) => *n as usize,
+                    _ => 0,
+                };
+                let tn: usize = match p.get("tri_n") {
+                    Some(ParamValue::U32(n)) => *n as usize,
+                    _ => 0,
+                };
+                let mut positions: Vec<Vec3> = Vec::with_capacity(vn);
+                for i in 0..vn {
+                    positions.push(Vec3::new(
+                        p_f32(&p, &format!("vert_{i}_x"), 0.0) + center.x,
+                        p_f32(&p, &format!("vert_{i}_y"), 0.0) + center.y,
+                        p_f32(&p, &format!("vert_{i}_z"), 0.0) + center.z,
+                    ));
+                }
+                let mut indices: Vec<u32> = Vec::with_capacity(tn * 3);
+                for i in 0..tn {
+                    for key in ["a", "b", "c"] {
+                        let v: u32 = match p.get(&format!("tri_{i}_{key}")) {
+                            Some(ParamValue::U32(v)) => *v,
+                            _ => 0,
+                        };
+                        indices.push(v);
+                    }
+                }
+                if positions.len() < 3 || indices.len() < 3 {
+                    return Err(geometry_err(
+                        model,
+                        g.id as u64,
+                        kind,
+                        "网格顶点或三角形索引不足（需要至少 3 顶点 + 1 三角形）",
+                    ));
+                }
+                attach.meshes.push(prism_core::MeshDesc::new(positions, indices));
+            }
+            other => {
+                return Err(geometry_err(model, g.id as u64, other, "render 侧未接线的 sdf kind"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn render_scene_frame(
     model: &SceneModel,
     compile: &CompileV2Output,
@@ -2140,18 +2382,44 @@ fn render_scene_frame(
         None => Material::new(Vec3::new(1.0, 1.0, 1.0), 0.5, 0.0),
     };
 
-    // ---- 实体半径（无 sdf = 0：软光追对 r=0 无命中，天然只出背景）--------
-    let mut radius: f32 = match &model.sphere {
-        Some(s) => {
+    // ---- 逐球装配（V3.1.1：多球，各球独立球心 / 半径 / 材质）------------
+    // W3 几何族的种子化半径扰动对**每一球**同尺度生效，不再只作用于单球视图。
+    let geo_scale: f32 = if w3.crafted { 1.0 + 0.05 * w3.geometry } else { 1.0 };
+    let sphere_descs: Vec<prism_core::SphereDesc> = model
+        .spheres
+        .iter()
+        .map(|s| {
             let p = resolve_params(s, channels, t, frame);
-            p_f32(&p, "radius", 1.0).max(0.0)
-        }
-        None => 0.0,
-    };
-    if w3.crafted {
-        // W3 几何族：受控的手工不完美 / 微不对称（种子化半径扰动）。
-        radius = (radius * (1.0 + 0.05 * w3.geometry)).max(0.0);
-    }
+            let r: f32 = (p_f32(&p, "radius", 1.0) * geo_scale).max(0.0);
+            // 未声明 center ⇒ 回落到 orbit_center（既有单球摆放口径，逐字节保持）。
+            let c = Vec3::new(
+                p_f32(&p, "center_x", center.x),
+                p_f32(&p, "center_y", center.y),
+                p_f32(&p, "center_z", center.z),
+            );
+            // 每球材质：sdf 节点带任一材质字段即用该球自己的材质，否则沿用
+            // 场景级 material（与既有单球行为一致）。
+            let has_own_mat: bool = p.get("albedo_r").is_some()
+                || p.get("roughness").is_some()
+                || p.get("metalness").is_some();
+            let m: Material = if has_own_mat {
+                Material::new(
+                    Vec3::new(
+                        p_f32(&p, "albedo_r", material.albedo.x),
+                        p_f32(&p, "albedo_g", material.albedo.y),
+                        p_f32(&p, "albedo_b", material.albedo.z),
+                    ),
+                    p_f32(&p, "roughness", material.roughness).clamp(0.0, 1.0),
+                    p_f32(&p, "metalness", material.metalness).clamp(0.0, 1.0),
+                )
+            } else {
+                material
+            };
+            prism_core::SphereDesc::new(c, r, m)
+        })
+        .collect();
+    // v1 遗留的单球视图：取首球半径；无球 = 0（r=0 无命中，天然只出背景）。
+    let radius: f32 = sphere_descs.first().map_or(0.0, |s| s.radius);
 
     // ---- 美学参数（theme 块；缺省关闭全部后期）---------------------------
     let mut aesthetic: Aesthetic = match &compile.theme {
@@ -2163,25 +2431,38 @@ fn render_scene_frame(
         aesthetic.contrast = (aesthetic.contrast * (1.0 + 0.10 * w3.composition_color)).max(0.0);
     }
 
-    // ---- 光源：DSL 的 light 块登记后忽略（后续接入），render 侧用
-    //      固定缺省灯（与内置演示同款：暖色方向光，确定性常量）-------------
-    let mut lights: Vec<Light> = vec![Light::new(
-        Vec3::new(1.0, -1.0, -0.5).normalize(),
-        Vec3::new(1.0, 244.0 / 255.0, 230.0 / 255.0),
-        3.0,
-    )];
-    if w3.crafted {
-        // W3 材质光照族：光源方向 / 强度 / 色偏的种子化微扰（Light::new 之前）。
+    // ---- 光源：V3.1.1 逐盏消费 DSL `stage3d light` ------------------------
+    // 旧实现在这里硬编码一盏暖色方向光，把 DSL 的 light 块「登记后忽略」，
+    // 导致写几盏灯、改方向 / 颜色 / 强度出片完全一样。现按声明序逐盏解析
+    // （含灯型）；未声明任何灯时用确定性缺省灯（见 default_lights 文档）。
+    let using_default_lights: bool = model.lights.is_empty();
+    let mut lights: Vec<Light> = if using_default_lights {
+        default_lights()
+    } else {
+        model
+            .lights
+            .iter()
+            .map(|l| resolve_light(l, channels, t, frame))
+            .collect()
+    };
+    if w3.crafted && using_default_lights {
+        // W3 材质光照族：与 V3.1 逐字相同的种子化微扰，只作用于缺省主光。
+        // DSL 显式声明的灯不被悄悄改写（用户输入即事实）。
         let dir: Vec3 = Vec3::new(1.0 + 0.20 * w3.material_light, -1.0, -0.5).normalize();
         let tint: Vec3 = Vec3::new(1.0, 244.0 / 255.0, 230.0 / 255.0);
         let intensity: f32 = 3.0 * (1.0 + 0.10 * w3.material_light);
         lights[0] = Light::new(dir, tint, intensity);
     }
 
+    // ---- V3.1.1：DSL 新几何 → SceneAttach（声明序即装配序）----------------
+    let mut attach: prism_core::SceneAttach = model.attach.clone();
+    assemble_geos(model, channels, t, frame, material, &mut attach)?;
+
     // ---- 组装 Scene 并复用既有求值器 --------------------------------------
     // 注意：build_render_request 的 eye 由 eval_camera_orbit(scene, t, duration)
     // 推导（orbit_center + 水平圆轨道），camera.eye / target 仅作契约占位。
     let scene: Scene = Scene {
+        spheres: sphere_descs,
         radius,
         orbit_center: center,
         orbit_radius,
@@ -2189,9 +2470,9 @@ fn render_scene_frame(
         lights,
         camera: Camera::new(Vec3::new(0.0, 0.0, -orbit_radius), center, fov_rad),
         aesthetic,
-        // T0：DSL 声明的附加能力（media / mesh / instance / texture / hair /
-        // 位移槽）。空 ⇒ 与加字段前逐字节同帧。
-        attach: model.attach.clone(),
+        // T0 附加能力 + V3.1.1 新几何（box / plane / paraboloid / mesh）。
+        // 空 ⇒ 与加字段前逐字节同帧。
+        attach,
     };
     let t_local: f32 = t - model.start;
     // 场景时长为正（活跃判据已保证）；防御性下限防除零。
@@ -2201,10 +2482,16 @@ fn render_scene_frame(
         // 种子化微扰，在 `eval_camera_orbit` 之前生效，不是帧后贴皮。
         dur_local = (dur_local * (1.0 + 0.15 * w3.edit_audio)).max(1.0e-3);
     }
-    let mut fb: Framebuffer = if model.curves.is_empty() {
+    // V3.1.1 能力路由：CpuRefBackend（--fast）只实现球 / 曲线 / 实例，
+    // box / plane / paraboloid / mesh 的求交在 prism-rt。声明了新几何就走
+    // rt 波前路径真实出片 —— 后端能力路由，不是按场景内容分流来过测。
+    let needs_rt_path: bool = !model.curves.is_empty()
+        || !model.geos.is_empty()
+        || !scene.attach.is_empty();
+    let mut fb: Framebuffer = if !needs_rt_path {
         render_frame(device, &scene, t_local, dur_local, w, h)
     } else {
-        // 曲线图元族：走 prism-rt CPU 波前路径（设备仅占位不用）。
+        // 曲线图元族 + V3.1.1 新几何：走 prism-rt CPU 波前路径（设备仅占位）。
         render_curve_frame(model, &scene, channels, t_local, dur_local, frame, w, h)?
     };
 
@@ -2243,8 +2530,15 @@ fn render_scene_frame(
     // V3.1 收尾 C：文本域真实插桩（无文本节点时不计时，避免虚增 calls）。
     if !model.texts.is_empty() {
         let _text_timer = crate::perf_domains::SegmentTimer::start(Domain::Text);
+        // V3.1.1 文字层错位修复：DSL 文字层通道（x/y/size/opacity 关键帧）
+        // 的时间轴以本场景起点为 0，而 `t` / `frame` 是全局影片时间 / 全局帧号。
+        // 多场景串接时若直接用全局值采样，第 2 个及以后场景的文字动画相位
+        // 会被整体平移 `start` 秒（文字提前/延后、串场）。改用与相机同源的
+        // 场景局部时间 `t_local` 与场景内帧号；单场景 start=0 ⇒ 逐字节不变。
+        let t_text: f32 = t_local.max(0.0);
+        let frame_text: u64 = frame.saturating_sub(model.text_base_frame);
         for text in &model.texts {
-            let p = resolve_params(text, channels, t, frame);
+            let p = resolve_params(text, channels, t_text, frame_text);
             overlay_text(&mut fb, &p, w, h).map_err(|err| {
                 RenderError::new(
                     err.code,
@@ -2290,9 +2584,18 @@ fn render_curve_frame(
     /// 固定弹射深度（直接光 + 一次间接足够呈现曲面明暗）。
     const CURVE_BOUNCES: u32 = 2;
 
-    let mut rt: RtScene = RtScene::default();
-    // 材质映射：DSL material → Lambert 反照率（Pbr 的 metalness/roughness
-    // 映射尚未接入；反照率是最影响识别的通道，先真跑）。
+    // V3.1.1 治本：rt 波前路径不再手工拼装**第二套** `RtScene`，而是复用
+    // `build_render_request` → `translate_scene` 这一条唯一翻译链。于是球 /
+    // 盒 / 平面 / 抛物面 / 网格 / 五类灯 / 介质 / 纹理 / 实例 / 毛发 / 位移
+    // 全部按同一份语义装配，彻底消除「DSL 声明了、装配层登记后丢掉」。
+    //
+    // ⑤ 的 π 口径也在这里收口：旧实现手工硬编码 `radiance = color × 3.0`、
+    // `cos_theta_max = 0.9`，与 `translate_scene` 差约 π 倍；两路共用
+    // `translate_lights` 后曝光一致。
+    let scene_req = crate::build_render_request(scene, t, duration, w, h);
+    let mut rt: RtScene = crate::rt_backend::translate_scene(&scene_req);
+    // 曲线图元是 GPU 请求契约里没有的基元族（A-2 走 CPU 波前），由本函数
+    // 在翻译结果之上叠加；其余一切几何都来自 `translate_scene`。
     let mat: MaterialKind = MaterialKind::Lambert { albedo: scene.material.albedo };
     for c in &model.curves {
         let p = resolve_params(c, channels, t, frame);
@@ -2349,18 +2652,14 @@ fn render_curve_frame(
                     "R5013",
                     format!("场景 '{}' 的 sdf 节点 {}（kind = '{other}'）", model.name, c.id),
                     format!("render 侧曲线路径不支持的 kind '{other}'"),
-                    "曲线路径仅接受 cylinder / cone / torus / revolution（分类阶段已拦，此为纵深防御）",
+                    "曲线路径仅接受 cylinder / cone / torus / revolution；box / plane / paraboloid / mesh 由 assemble_geos 走另一条装配路径",
                 ));
             }
         }
     }
-    // 光源：与 GPU 球体路径同款固定暖色方向光（确定性常量，DSL light 块
-    // 的运行时接入尚未实装——两路同口径，不静默双标）。
-    rt.lights = vec![prism_rt::integrator::Light::Directional {
-        direction: Vec3::new(1.0, -1.0, -0.5).normalize(),
-        radiance: Vec3::new(1.0, 244.0 / 255.0, 230.0 / 255.0) * 3.0,
-        cos_theta_max: 0.9,
-    }];
+    // 灯已由 `translate_scene` → `translate_lights` 按灯型逐盏装配（五类
+    // 灯型 + 统一 `π` / `cos_theta_max = 1.0`），此处不再二次赋值 —— 两处
+    // 硬编码灯的根因正是「各写一份」。
 
     // 相机：复用 core 场景的轨道机位（eval_camera_orbit）与 fov（弧度）。
     // rt Camera::new 对 fov_deg 有 (0,180) 开区间断言 ⇒ 非有限回落 45°、
@@ -2958,12 +3257,22 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_sdf_box_errors_not_panics() {
+    fn v311_box_sdf_renders_instead_of_erroring() {
+        // 【V3.1.1 旧断言升级】原 `unsupported_sdf_box_errors_not_panics`
+        // 把「box 缺求交实现 ⇒ R5013」固化成正确行为。V3.1.1 已把 box
+        // 接进 prism_rt::Scene::boxes，故换成**更强**的正向断言：能出片、
+        // 有非黑像素；「改尺寸 / 材质 ⇒ 像素变」由 qa_v311_wiring 的端到端
+        // 用例 v311_new_geometry_dsl_changes_pixels 逐项覆盖。
         let compile: CompileV2Output = compile_with_node(StructureId::EntityRepresentation, "box");
         let mut device = prism_gpu::CpuRefBackend;
-        let err: RenderError = render_movie(&compile, &mut device).expect_err("sdf box 必须明确报错");
-        assert_eq!(err.code, "R5013");
-        assert!(err.to_string().contains("box"));
+        let d = render_movie(&compile, &mut device)
+            .expect("V3.1.1：sdf box 已接线，应真实出片而不是抛 R5013");
+        assert!(!d.frames.is_empty(), "box 场景应产出至少一帧");
+        let nonblack: bool = d.frames[0]
+            .pixels
+            .chunks_exact(4)
+            .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0);
+        assert!(nonblack, "box 场景不应产出全黑画面");
     }
 
     #[test]
@@ -3397,10 +3706,13 @@ mod tests {
                 duration,
                 camera: None,
                 material: None,
-                sphere: None,
                 curves: Vec::new(),
                 sims: Vec::new(),
                 sim_base_frame: 0,
+                text_base_frame: 0,
+                spheres: Vec::new(),
+                lights: Vec::new(),
+                geos: Vec::new(),
                 texts: Vec::new(),
                 wiring_nodes: Vec::new(),
             }

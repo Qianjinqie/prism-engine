@@ -765,21 +765,20 @@ fn registered_ids(scene: &SceneV2) -> impl Iterator<Item = NodeId> + '_ {
         .chain(scene.post.node_ids.iter().copied())
 }
 
-/// 场景 id 窗口推演：light v2 节点不进任何 Info 清单，按 id 区间归属场景。
+/// 场景 id 窗口推演：按节点 id 区间归属场景（V3.1.1）。
 ///
 /// # 不变式（codegen 分配纪律）
 /// 节点 id 全局递增分配且按场景顺序连续：场景 i 的全部节点 id 小于场景
 /// j>i 的全部节点 id。于是：
-/// - 下界 `lo` = 1 + 更早场景的最大登记 id——sound（不丢本场景领先的
-///   light 节点：本场景块起点 > 更早场景全部 id ≥ 其登记 id）；
-/// - 上界 `hi` = 更晚场景的最小登记 id，无更晚场景则图内最大 id + 1——
-///   sound（本场景全部 id < 更晚场景全部 id）。
+/// - 下界 `lo` = 1 + 更早场景的最大登记 id；
+/// - 上界 `hi` = 更晚场景的最小登记 id，无更晚场景则图内最大 id + 1。
+/// 两者 sound：本场景全部 id 严格落在 `[lo, hi)` 内。
 ///
-/// # 已知边界（诚实记录，不静默）
-/// 退化形态「某场景的 stage3d 只含 light（无 camera/sdf/material）且声明在
-/// 图层之前」时，其 light 节点可能被归到前一场景窗口（两个相邻场景都无登记
-/// id 时不可判别）。DSL 常见形态（stage3d 带 camera，camera 先于 light 分配
-/// 且登记在 node_ids）下归属精确。
+/// # V3.1.1 旧边界已消除
+/// V3.1 的 `stage3d light` 节点进 `deferred`、不进 `node_ids`，于是「某场景
+/// 只声明 light（无 camera/sdf/material）」时窗口两侧都可能没有登记 id，
+/// 该 light 会被归到前一场景窗口。V3.1.1 起 light 是真实渲染消费面节点，
+/// 进 `scene.node_ids`，`registered_ids` 覆盖它，上述退化形态不再成立。
 fn scene_id_window(compile: &CompileV2Output, scene_index: usize) -> (NodeId, NodeId) {
     let mut lo: NodeId = 1;
     for earlier in &compile.scenes[..scene_index] {

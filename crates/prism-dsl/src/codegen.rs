@@ -106,18 +106,27 @@ fn hex_to_vec3(c: (u8, u8, u8)) -> Vec3 {
 
 /// 把 v1 AST 映射为引擎产物。至此语法 / 语义已全部校验通过，本函数不会失败。
 pub(crate) fn codegen(doc: &DocumentAst) -> crate::CompileOutput {
-    // ---- sphere / material（缺省：半径 1，白色中性材质） ----
-    let sphere: Option<&crate::ast::SphereAst> = doc.scene.sphere.as_ref();
-    let radius: f32 = sphere.map_or(DEFAULT_RADIUS, |s| s.radius);
-    let material: prism_core::Material = match sphere.and_then(|s| s.material.as_ref()) {
-        Some(m) => prism_core::Material::new(
-            m.albedo.map_or(Vec3::new(1.0, 1.0, 1.0), hex_to_vec3),
-            m.roughness.unwrap_or(DEFAULT_ROUGHNESS),
-            m.metalness.unwrap_or(DEFAULT_METALNESS),
-        ),
-        // 缺省材质：纯白 albedo / 中等粗糙 / 非金属。
-        None => prism_core::Material::new(Vec3::new(1.0, 1.0, 1.0), DEFAULT_ROUGHNESS, DEFAULT_METALNESS),
+    // ---- spheres / material（V3.1.1：多球，各球独立球心 / 半径 / 材质） ----
+    // 材质换算抽成闭包，供「首球兼容视图」与「逐球装配」共用，避免两份口径。
+    let mat_of = |m: Option<&crate::ast::MaterialAst>| -> prism_core::Material {
+        match m {
+            Some(m) => prism_core::Material::new(
+                m.albedo.map_or(Vec3::new(1.0, 1.0, 1.0), hex_to_vec3),
+                m.roughness.unwrap_or(DEFAULT_ROUGHNESS),
+                m.metalness.unwrap_or(DEFAULT_METALNESS),
+            ),
+            // 缺省材质：纯白 albedo / 中等粗糙 / 非金属。
+            None => prism_core::Material::new(
+                Vec3::new(1.0, 1.0, 1.0), DEFAULT_ROUGHNESS, DEFAULT_METALNESS,
+            ),
+        }
     };
+    // v1 遗留的单球视图（radius / material）：取声明的首球，无球时用既有
+    // 缺省。装配层以 `Scene::sphere_descs()` 为唯一事实源，这两字段只在
+    // `spheres` 为空时用于合成缺省单球，并供既有 v1 断言读取。
+    let first: Option<&crate::ast::SphereAst> = doc.scene.spheres.first();
+    let radius: f32 = first.map_or(DEFAULT_RADIUS, |s| s.radius);
+    let material: prism_core::Material = mat_of(first.and_then(|s| s.material.as_ref()));
 
     // ---- camera / orbit（缺省：中心原点、轨道半径 8、fov 45°） ----
     let cam: Option<&crate::ast::CameraAst> = doc.scene.camera.as_ref();
@@ -165,7 +174,23 @@ pub(crate) fn codegen(doc: &DocumentAst) -> crate::CompileOutput {
             OutputFormatAst::Png => OutputFormat::Png,
         });
 
+    // 逐球装配：未声明 center 的球沿用 `orbit_center`（既有单球摆放口径，
+    // 逐字节保持 v1 行为）；显式 center 用 DSL 值。声明顺序即装配顺序。
+    let spheres: Vec<prism_core::SphereDesc> = doc
+        .scene
+        .spheres
+        .iter()
+        .map(|s| {
+            prism_core::SphereDesc::new(
+                s.center.unwrap_or(orbit_center),
+                s.radius,
+                mat_of(s.material.as_ref()),
+            )
+        })
+        .collect();
+
     let scene: prism_core::Scene = prism_core::Scene {
+        spheres,
         radius,
         orbit_center,
         orbit_radius,
@@ -1119,8 +1144,9 @@ pub(crate) fn codegen_v2(doc: &DocumentV2Ast) -> Result<CompileV2Output, DslErro
         let mut post: PostInfo = PostInfo::default();
         let mut audio: Option<AudioInfo> = None;
         let mut notes: Vec<NoteInfo> = Vec::new();
-        // 已投影但不进 node_ids（render 消费面）的节点：audio / post / light。
+        // 已投影但不进 node_ids（render 消费面）的节点：audio / post。
         // 进 graph 供求值台可见，登记于各块 Info；进 node_ids 会误报 R5010。
+        // V3.1.1：light 已从本集合移出 —— 它现在由 render 侧真实消费。
         let mut deferred_ids: Vec<NodeId> = Vec::new();
         // T0：本场景的附加能力（介质 / 网格 / 实例 / 纹理 / 毛发）。
         let mut attach: prism_core::SceneAttach = prism_core::SceneAttach::default();
@@ -1137,7 +1163,7 @@ pub(crate) fn codegen_v2(doc: &DocumentV2Ast) -> Result<CompileV2Output, DslErro
         for item in &scene.items {
             match item {
                 SceneItem::Stage3d(st) => {
-                    let cam: CameraOrbit = build_stage3d(&mut b, st, si, &mut deferred_ids)?;
+                    let cam: CameraOrbit = build_stage3d(&mut b, st, si)?;
                     camera = Some(cam);
                 }
                 SceneItem::Layer(l) => {
@@ -1305,12 +1331,15 @@ fn codegen_fonts(doc: &DocumentV2Ast) -> Vec<FontSlotSpec> {
 // ---------------------------------------------------------------------------
 
 /// stage3d 块 → 节点（camera→S5、sdf→S12、material→S8、light→S8 源项），
-/// 返回场景相机摘要。light 节点经 `deferred` 登记（进 graph 不进 node_ids）。
+/// 返回场景相机摘要。
+///
+/// V3.1.1：light 节点**进渲染消费面**。旧实现把 light id 塞进 `deferred`，
+/// 于是它只在节点图里可见、`scene.node_ids` 里没有，render 的 `build_models`
+/// 根本遍历不到 —— 这正是「DSL 写几盏灯出片完全一样」的装配层断点。
 fn build_stage3d(
     b: &mut V2Builder,
     st: &Stage3dAst,
     si: usize,
-    deferred: &mut Vec<NodeId>,
 ) -> Result<CameraOrbit, DslError> {
     // camera：至多一个（parser 已保证），无则缺省轨道。
     let mut orbit: CameraOrbit =
@@ -1324,11 +1353,10 @@ fn build_stage3d(
     for mat in &st.materials {
         build_material(b, mat, si)?;
     }
-    // light：参数白名单校验（direction / color / intensity）后投影为 S8 源项
-    // 节点（「light = 场景源项 g」模式标签；原「校验后登记忽略」断点已补）。
+    // light：按声明序投影为 S8 源项节点，全部进 node_ids（渲染消费面）。
+    // 灯型 / 方向 / 颜色 / 强度的字段白名单与参数落地都在 build_light 内。
     for light in &st.lights {
-        let id: NodeId = build_light(b, light, si)?;
-        deferred.push(id);
+        build_light(b, light, si)?;
     }
     Ok(orbit)
 }
@@ -1439,7 +1467,9 @@ fn build_camera(b: &mut V2Builder, cam: &CameraV2Ast, si: usize) -> Result<Camer
 /// sdf 条目 → S12 实体表示节点。
 ///
 /// # kind 支持集（曲线图元扩展）
-/// - `sphere`：`radius` 缺省 1、负值 P1015（v1 既有口径不变）；
+/// - `sphere`：`radius` 缺省 1、负值 P1015（v1 既有口径不变）；V3.1.1 起
+///   另接受 `center`（vec3，缺省回落到相机 orbit_center）、`albedo` /
+///   `roughness` / `metalness`（每球独立材质，缺省沿用场景级 material）；
 /// - `box`：解析接受，render 侧 R5013（求交未接入，保留原错误）；
 /// - `cylinder` / `cone`：`radius` + `half_height`（必填，须 > 0）；
 /// - `torus`：`major` + `minor`（必填，须 > 0）；
@@ -1458,10 +1488,23 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
     let mut radius_static: Option<f32> = None;
     let mut radius_line: usize = sdf.line;
     let mut center: Option<Vec3> = None;
+    // V3.1.1：每球独立材质（未声明 ⇒ 沿用场景级 material 节点）。
+    let mut albedo: Option<(u8, u8, u8)> = None;
+    let mut roughness: Option<f32> = None;
+    let mut metalness: Option<f32> = None;
     let mut half_height: Option<f32> = None;
     let mut major: Option<f32> = None;
     let mut minor: Option<f32> = None;
     let mut profile: Option<Vec<[f32; 2]>> = None;
+    // V3.1.1 新几何字段（按 kind 白名单分流，声明了不被该 kind 支持即报错）。
+    let mut half_extents: Option<Vec3> = None;
+    let mut point: Option<Vec3> = None;
+    let mut normal: Option<Vec3> = None;
+    let mut half_extent: Option<f32> = None;
+    let mut k_parab: Option<f32> = None;
+    let mut r_max: Option<f32> = None;
+    let mut mesh_verts: Option<Vec<Vec3>> = None;
+    let mut mesh_tris: Option<Vec<[u32; 3]>> = None;
     for f in &sdf.fields {
         match f.name.as_str() {
             "kind" => {
@@ -1496,6 +1539,21 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
                     type_err(f.line, "sdf 块中字段 'center'", "vec3（如 0,1,0）", f.value.as_ref())
                 })?);
             }
+            "albedo" => {
+                albedo = Some(color_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'albedo'", "#RRGGBB 颜色", f.value.as_ref())
+                })?);
+            }
+            "roughness" => {
+                roughness = Some(num_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'roughness'", "数字", f.value.as_ref())
+                })?);
+            }
+            "metalness" => {
+                metalness = Some(num_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'metalness'", "数字", f.value.as_ref())
+                })?);
+            }
             "half_height" => {
                 half_height = Some(num_of(f.value.as_ref()).ok_or_else(|| {
                     type_err(f.line, "sdf 块中字段 'half_height'", "正数字（如 1）", f.value.as_ref())
@@ -1514,6 +1572,42 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
             "profile" => {
                 profile = Some(parse_sdf_profile(f)?);
             }
+            "half_extents" => {
+                half_extents = Some(vec3_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'half_extents'", "vec3（如 1,1,1）", f.value.as_ref())
+                })?);
+            }
+            "point" => {
+                point = Some(vec3_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'point'", "vec3（如 0,-1,0）", f.value.as_ref())
+                })?);
+            }
+            "normal" => {
+                normal = Some(vec3_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'normal'", "vec3（如 0,1,0）", f.value.as_ref())
+                })?);
+            }
+            "half_extent" => {
+                half_extent = Some(num_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'half_extent'", "正数字", f.value.as_ref())
+                })?);
+            }
+            "k" => {
+                k_parab = Some(num_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'k'", "正数字（曲率）", f.value.as_ref())
+                })?);
+            }
+            "r_max" => {
+                r_max = Some(num_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "sdf 块中字段 'r_max'", "正数字（径向截断）", f.value.as_ref())
+                })?);
+            }
+            "verts" => {
+                mesh_verts = Some(parse_sdf_verts(f)?);
+            }
+            "tris" => {
+                mesh_tris = Some(parse_sdf_tris(f)?);
+            }
             // 其余字段名（含未识别与越权）由 kind 定株后的白名单重扫描
             // 统一报 P1002——见下方 `allowed` 校验。
             _ => {}
@@ -1523,16 +1617,20 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
         return Err(err_at(
             sdf.line,
             format!(
-                "[P1003] sdf '{}' 缺少必填字段 'kind'\n  建议：kind sphere 或 kind cylinder（支持：sphere / box / cylinder / cone / torus / revolution）",
+                "[P1003] sdf '{}' 缺少必填字段 'kind'\n  建议：kind sphere（支持：sphere / box / plane / paraboloid / mesh / cylinder / cone / torus / revolution）",
                 sdf.name
             ),
         ));
     }
-    if !matches!(kind, "sphere" | "box" | "cylinder" | "cone" | "torus" | "revolution") {
+    if !matches!(
+        kind,
+        "sphere" | "box" | "plane" | "paraboloid" | "mesh" | "cylinder" | "cone" | "torus"
+            | "revolution"
+    ) {
         return Err(err_at(
             sdf.line,
             format!(
-                "[P1002] 未知的 sdf kind '{}'\n  建议：当前支持 sphere / box / cylinder / cone / torus / revolution",
+                "[P1002] 未知的 sdf kind '{}'\n  建议：当前支持 sphere / box / plane / paraboloid / mesh / cylinder / cone / torus / revolution",
                 kind
             ),
         ));
@@ -1541,8 +1639,12 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
     // 修复后可再报下一个）。既覆盖未识别字段名，也覆盖"已识别但该 kind
     // 不收起"的字段（如 torus 上的 radius）。
     let allowed: &[&str] = match kind {
-        "sphere" => &["kind", "radius"],
-        "box" => &["kind"],
+        "sphere" => &["kind", "radius", "center", "albedo", "roughness", "metalness"],
+        "box" => &["kind", "center", "half_extents", "albedo", "roughness", "metalness"],
+        "plane" => &["kind", "point", "normal", "half_extent", "albedo", "roughness", "metalness"],
+        "paraboloid" => &["kind", "k", "r_max", "albedo", "roughness", "metalness"],
+        // mesh 沿用场景级 material；不允许声明本链路不会消费的材质字段。
+        "mesh" => &["kind", "center", "verts", "tris"],
         "cylinder" | "cone" => &["kind", "center", "radius", "half_height"],
         "torus" => &["kind", "center", "major", "minor"],
         "revolution" => &["kind", "center", "profile"],
@@ -1561,6 +1663,38 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
     }
     // 必填字段（P1027）与尺寸值域（P1028 / sphere 既有 P1015）。
     match kind {
+        "box" => {
+            if half_extents.is_none() {
+                return Err(err_at(
+                    sdf.line,
+                    format!("[P1027] sdf '{}'（kind box）缺少必填字段 'half_extents'\n  建议：half_extents(1,1,1)", sdf.name),
+                ));
+            }
+        }
+        "plane" => {
+            if point.is_none() || normal.is_none() {
+                return Err(err_at(
+                    sdf.line,
+                    format!("[P1027] sdf '{}'（kind plane）需要 point 与 normal\n  建议：point(0,-1,0) normal(0,1,0)", sdf.name),
+                ));
+            }
+        }
+        "paraboloid" => {
+            if k_parab.is_none() || r_max.is_none() {
+                return Err(err_at(
+                    sdf.line,
+                    format!("[P1027] sdf '{}'（kind paraboloid）需要 k 与 r_max\n  建议：k 0.5 r_max 2", sdf.name),
+                ));
+            }
+        }
+        "mesh" => {
+            if mesh_verts.is_none() || mesh_tris.is_none() {
+                return Err(err_at(
+                    sdf.line,
+                    format!("[P1027] sdf '{}'（kind mesh）需要 verts 与 tris 子块\n  建议：verts {{ v {{ x 0 y 0 z 0 }} ... }} tris {{ t {{ a 0 b 1 c 2 }} }}", sdf.name),
+                ));
+            }
+        }
         "cylinder" | "cone" => {
             if !radius_seen {
                 return Err(err_at(
@@ -1668,6 +1802,51 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
                 }
             }
         }
+        "box" => {
+            if let Some(he) = half_extents {
+                if !(he.x > 0.0 && he.y > 0.0 && he.z > 0.0) {
+                    return Err(err_at(sdf.line, format!("[P1028] sdf.half_extents 三个分量必须为正（得到 {},{},{}）", he.x, he.y, he.z)));
+                }
+            }
+        }
+        "plane" => {
+            if let Some(h) = half_extent {
+                if !(h > 0.0) {
+                    return Err(err_at(sdf.line, format!("[P1028] sdf.half_extent 必须为正（得到 {}）", h)));
+                }
+            }
+            if let Some(n) = normal {
+                if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite())
+                    || (n.x * n.x + n.y * n.y + n.z * n.z) <= 1e-12
+                {
+                    return Err(err_at(sdf.line, "[P1028] sdf.normal 必须是非零有限 vec3".to_string()));
+                }
+            }
+        }
+        "paraboloid" => {
+            if let Some(k) = k_parab {
+                if !(k > 0.0) {
+                    return Err(err_at(sdf.line, format!("[P1028] sdf.k 必须为正（得到 {}）", k)));
+                }
+            }
+            if let Some(r) = r_max {
+                if !(r > 0.0) {
+                    return Err(err_at(sdf.line, format!("[P1028] sdf.r_max 必须为正（得到 {}）", r)));
+                }
+            }
+        }
+        "mesh" => {
+            if let (Some(vs), Some(ts)) = (mesh_verts.as_ref(), mesh_tris.as_ref()) {
+                if ts.is_empty() {
+                    return Err(err_at(sdf.line, "[P1027] sdf kind mesh 的 tris 至少需要 1 个三角形".to_string()));
+                }
+                for t in ts {
+                    if t.iter().any(|&i| i as usize >= vs.len()) {
+                        return Err(err_at(sdf.line, format!("[P1028] sdf kind mesh 的三角形索引越界（顶点数 {}，索引 {:?}）", vs.len(), t)));
+                    }
+                }
+            }
+        }
         _ => {}
     }
     let id: NodeId = b.alloc_id();
@@ -1678,6 +1857,18 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
         node.params.set("center_x", ParamValue::F32(c.x));
         node.params.set("center_y", ParamValue::F32(c.y));
         node.params.set("center_z", ParamValue::F32(c.z));
+    }
+    // V3.1.1 每球材质：只有 DSL 显式声明才写入，渲染侧据此覆盖场景级材质。
+    if let Some((r, g, b)) = albedo {
+        node.params.set("albedo_r", ParamValue::F32(r as f32 / 255.0));
+        node.params.set("albedo_g", ParamValue::F32(g as f32 / 255.0));
+        node.params.set("albedo_b", ParamValue::F32(b as f32 / 255.0));
+    }
+    if let Some(v) = roughness {
+        node.params.set("roughness", ParamValue::F32(v));
+    }
+    if let Some(v) = metalness {
+        node.params.set("metalness", ParamValue::F32(v));
     }
     if let Some(h) = half_height {
         node.params.set("half_height", ParamValue::F32(h));
@@ -1695,6 +1886,47 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
             node.params.set(format!("profile_y_{i}"), ParamValue::F32(p[1]));
         }
     }
+    // V3.1.1 新几何：DSL 的每个尺寸 / 位置字段都落成节点参数，装配层逐项消费。
+    if let Some(he) = half_extents {
+        node.params.set("half_extents_x", ParamValue::F32(he.x));
+        node.params.set("half_extents_y", ParamValue::F32(he.y));
+        node.params.set("half_extents_z", ParamValue::F32(he.z));
+    }
+    if let Some(v) = point {
+        node.params.set("point_x", ParamValue::F32(v.x));
+        node.params.set("point_y", ParamValue::F32(v.y));
+        node.params.set("point_z", ParamValue::F32(v.z));
+    }
+    if let Some(v) = normal {
+        node.params.set("normal_x", ParamValue::F32(v.x));
+        node.params.set("normal_y", ParamValue::F32(v.y));
+        node.params.set("normal_z", ParamValue::F32(v.z));
+    }
+    if let Some(v) = half_extent {
+        node.params.set("half_extent", ParamValue::F32(v));
+    }
+    if let Some(v) = k_parab {
+        node.params.set("k", ParamValue::F32(v));
+    }
+    if let Some(v) = r_max {
+        node.params.set("r_max", ParamValue::F32(v));
+    }
+    if let Some(vs) = mesh_verts {
+        node.params.set("vert_n", ParamValue::U32(vs.len() as u32));
+        for (i, v) in vs.iter().enumerate() {
+            node.params.set(format!("vert_{i}_x"), ParamValue::F32(v.x));
+            node.params.set(format!("vert_{i}_y"), ParamValue::F32(v.y));
+            node.params.set(format!("vert_{i}_z"), ParamValue::F32(v.z));
+        }
+    }
+    if let Some(ts) = mesh_tris {
+        node.params.set("tri_n", ParamValue::U32(ts.len() as u32));
+        for (i, t) in ts.iter().enumerate() {
+            node.params.set(format!("tri_{i}_a"), ParamValue::U32(t[0]));
+            node.params.set(format!("tri_{i}_b"), ParamValue::U32(t[1]));
+            node.params.set(format!("tri_{i}_c"), ParamValue::U32(t[2]));
+        }
+    }
     if radius_channel.is_some() {
         node.bindings.push(NodeBinding {
             param: "radius".to_string(),
@@ -1704,6 +1936,142 @@ fn build_sdf(b: &mut V2Builder, sdf: &SdfAst, si: usize) -> Result<NodeId, DslEr
     b.graph.add_node(node).expect("递增 id 不应重复");
     b.block_nodes.insert((si, "sdf", sdf.name.clone()), id);
     Ok(id)
+}
+
+/// sdf `verts` 块 → 顶点列表（`{ v { x .. y .. z .. } ... }`，V3.1.1 mesh）。
+fn parse_sdf_verts(f: &NamedField) -> Result<Vec<Vec3>, DslError> {
+    let (_, entries) = block_of(f.value.as_ref()).ok_or_else(|| {
+        type_err(
+            f.line,
+            "sdf 块中字段 'verts'",
+            "子块（{ v { x .. y .. z .. } ... }）",
+            f.value.as_ref(),
+        )
+    })?;
+    let mut out: Vec<Vec3> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let (block_name, vfs) = block_of(e.value.as_ref()).ok_or_else(|| {
+            type_err(
+                e.line,
+                "sdf verts 中的条目",
+                "带名子块（v { x .. y .. z .. }）",
+                e.value.as_ref(),
+            )
+        })?;
+        if e.name != "v" || (!block_name.is_empty() && block_name != "v") {
+            let shown: &str = if e.name.is_empty() { block_name } else { &e.name };
+            return Err(err_at(
+                e.line,
+                format!("[P1029] sdf.verts 子条目名应为 'v'，却得到 '{}'\n  建议：verts {{ v {{ x 0 y 0 z 0 }} }}", shown),
+            ));
+        }
+        let mut x: Option<f32> = None;
+        let mut y: Option<f32> = None;
+        let mut z: Option<f32> = None;
+        for g in vfs {
+            match g.name.as_str() {
+                "x" => x = Some(num_of(g.value.as_ref()).ok_or_else(|| {
+                    type_err(g.line, "sdf verts v 块中字段 'x'", "数字", g.value.as_ref())
+                })?),
+                "y" => y = Some(num_of(g.value.as_ref()).ok_or_else(|| {
+                    type_err(g.line, "sdf verts v 块中字段 'y'", "数字", g.value.as_ref())
+                })?),
+                "z" => z = Some(num_of(g.value.as_ref()).ok_or_else(|| {
+                    type_err(g.line, "sdf verts v 块中字段 'z'", "数字", g.value.as_ref())
+                })?),
+                other => {
+                    return Err(err_at(
+                        g.line,
+                        format!("[P1002] sdf verts v 块中未知字段 '{}'（允许：x / y / z）", other),
+                    ));
+                }
+            }
+        }
+        match (x, y, z) {
+            (Some(x), Some(y), Some(z)) => out.push(Vec3::new(x, y, z)),
+            _ => {
+                return Err(err_at(
+                    e.line,
+                    "[P1027] sdf verts 的 v 块需要 x / y / z 三个字段".to_string(),
+                ));
+            }
+        }
+    }
+    if out.len() < 3 {
+        return Err(err_at(
+            f.line,
+            "[P1027] sdf kind mesh 的 verts 至少需要 3 个顶点".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+/// sdf `tris` 块 → 三角形索引（`{ t { a .. b .. c .. } ... }`，V3.1.1 mesh）。
+fn parse_sdf_tris(f: &NamedField) -> Result<Vec<[u32; 3]>, DslError> {
+    let (_, entries) = block_of(f.value.as_ref()).ok_or_else(|| {
+        type_err(
+            f.line,
+            "sdf 块中字段 'tris'",
+            "子块（{ t { a .. b .. c .. } ... }）",
+            f.value.as_ref(),
+        )
+    })?;
+    let idx = |g: &NamedField| -> Result<u32, DslError> {
+        let v: f32 = num_of(g.value.as_ref()).ok_or_else(|| {
+            type_err(g.line, "sdf tris t 块中的索引", "非负整数", g.value.as_ref())
+        })?;
+        if !(v.is_finite() && v >= 0.0 && v.fract() == 0.0) {
+            return Err(err_at(
+                g.line,
+                format!("[P1028] sdf tris 索引必须是非负整数（得到 {}）", v),
+            ));
+        }
+        Ok(v as u32)
+    };
+    let mut out: Vec<[u32; 3]> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let (block_name, tfs) = block_of(e.value.as_ref()).ok_or_else(|| {
+            type_err(
+                e.line,
+                "sdf tris 中的条目",
+                "带名子块（t { a .. b .. c .. }）",
+                e.value.as_ref(),
+            )
+        })?;
+        if e.name != "t" || (!block_name.is_empty() && block_name != "t") {
+            let shown: &str = if e.name.is_empty() { block_name } else { &e.name };
+            return Err(err_at(
+                e.line,
+                format!("[P1029] sdf.tris 子条目名应为 't'，却得到 '{}'", shown),
+            ));
+        }
+        let mut a: Option<u32> = None;
+        let mut b: Option<u32> = None;
+        let mut c: Option<u32> = None;
+        for g in tfs {
+            match g.name.as_str() {
+                "a" => a = Some(idx(g)?),
+                "b" => b = Some(idx(g)?),
+                "c" => c = Some(idx(g)?),
+                other => {
+                    return Err(err_at(
+                        g.line,
+                        format!("[P1002] sdf tris t 块中未知字段 '{}'（允许：a / b / c）", other),
+                    ));
+                }
+            }
+        }
+        match (a, b, c) {
+            (Some(a), Some(b), Some(c)) => out.push([a, b, c]),
+            _ => {
+                return Err(err_at(
+                    e.line,
+                    "[P1027] sdf tris 的 t 块需要 a / b / c 三个索引".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// sdf `profile` 块 → `(r, y)` 点列（`{ pt { r .. y .. } ... }`）。
@@ -1918,12 +2286,78 @@ fn build_material(b: &mut V2Builder, mat: &MaterialV2Ast, si: usize) -> Result<N
 /// 字段缺席时的缺省：direction (1,-1,-0.5)（两个黄金示例的主光方向：
 /// `examples/w2d_showcase.prism` 与 `lib.rs` 黄金测试）、color 白、
 /// intensity 1.0（与 v1 `DEFAULT_LIGHT_INTENSITY` 一致）。
+/// light 块 → S8 源项节点（V3.1.1：五类灯型 + 逐 kind 字段白名单）。
+///
+/// # 铁律
+///
+/// 任何「DSL 声明了但渲染侧不支持」的字段 / kind 都在这里以 P1002 报错，
+/// 绝不静默忽略、绝不登记后丢掉。`environment` 在 `prism_rt` 是 W2 占位
+/// （不参与任何计算），因此显式拒绝并给出可用灯型建议。
+///
+/// # 缺省（写进 docs/v3.1.1-DSL-接线.md）
+///
+/// `kind` 缺省 `directional`（向后兼容）；`direction` (1,-1,-0.5)、`color`
+/// #ffffff、`intensity` 1.0、`position` (0,2,0)、`radius` 1.0、
+/// `edge_u` (1,0,0)、`edge_v` (0,0,1)。
 fn build_light(b: &mut V2Builder, light: &LightV2Ast, si: usize) -> Result<NodeId, DslError> {
+    // 先定株 kind（白名单按 kind 分流），再逐字段解析与落地。
+    let mut kind: &str = "directional";
+    for f in &light.fields {
+        if f.name == "kind" {
+            kind = ident_of(f.value.as_ref()).ok_or_else(|| {
+                type_err(
+                    f.line,
+                    "light 块中字段 'kind'",
+                    "标识符（directional / ambient / rect / sphere）",
+                    f.value.as_ref(),
+                )
+            })?;
+        }
+    }
+    if !matches!(kind, "directional" | "ambient" | "rect" | "sphere" | "environment") {
+        return Err(err_at(
+            light.line,
+            format!(
+                "[P1002] 未知的 light kind '{}'\n  建议：支持 directional / ambient / rect / sphere（environment 是 W2 占位，不可用）",
+                kind
+            ),
+        ));
+    }
+    if kind == "environment" {
+        return Err(err_at(
+            light.line,
+            "[P1002] light kind 'environment' 暂不支持：prism_rt 侧是 W2 占位（不参与任何计算），声明它等于静默忽略\n  建议：改用 directional / ambient / rect / sphere；需要均匀底色请用 ambient".to_string(),
+        ));
+    }
+    let allowed: &[&str] = match kind {
+        "directional" => &["kind", "direction", "color", "intensity"],
+        "ambient" => &["kind", "color", "intensity"],
+        "sphere" => &["kind", "color", "intensity", "position", "radius"],
+        "rect" => &["kind", "color", "intensity", "position", "edge_u", "edge_v"],
+        _ => &[],
+    };
+    if let Some(f) = light.fields.iter().find(|f| !allowed.contains(&f.name.as_str())) {
+        return Err(err_at(
+            f.line,
+            format!(
+                "[P1002] light 块中字段 '{}' 对 kind '{}' 非法（允许：{}）\n  建议：direction(1,-1,-0.5) color #fff4e6 intensity 3 position(0,2,0) radius 1 edge_u(1,0,0) edge_v(0,0,1)",
+                f.name,
+                kind,
+                allowed.join(" / ")
+            ),
+        ));
+    }
+
     let mut direction: Vec3 = Vec3::new(1.0, -1.0, -0.5);
     let mut color: (u8, u8, u8) = (255, 255, 255);
     let mut intensity: f32 = DEFAULT_LIGHT_INTENSITY;
+    let mut position: Option<Vec3> = None;
+    let mut radius: Option<f32> = None;
+    let mut edge_u: Option<Vec3> = None;
+    let mut edge_v: Option<Vec3> = None;
     for f in &light.fields {
         match f.name.as_str() {
+            "kind" => {}
             "direction" => {
                 direction = vec3_of(f.value.as_ref()).ok_or_else(|| {
                     type_err(
@@ -1936,37 +2370,62 @@ fn build_light(b: &mut V2Builder, light: &LightV2Ast, si: usize) -> Result<NodeI
             }
             "color" => {
                 color = color_of(f.value.as_ref()).ok_or_else(|| {
-                    type_err(
-                        f.line,
-                        "light 块中字段 'color'",
-                        "#RRGGBB 颜色",
-                        f.value.as_ref(),
-                    )
+                    type_err(f.line, "light 块中字段 'color'", "#RRGGBB 颜色", f.value.as_ref())
                 })?;
             }
             "intensity" => {
                 intensity = num_of(f.value.as_ref()).ok_or_else(|| {
-                    type_err(
-                        f.line,
-                        "light 块中字段 'intensity'",
-                        "数字",
-                        f.value.as_ref(),
-                    )
+                    type_err(f.line, "light 块中字段 'intensity'", "数字", f.value.as_ref())
                 })?;
             }
-            other => {
-                return Err(err_at(
-                    f.line,
-                    format!(
-                        "[P1002] light 块中未知字段 '{}'（允许：direction / color / intensity）\n  建议：direction(1,-1,-0.5) color #fff4e6 intensity 3",
-                        other
-                    ),
-                ));
+            "position" => {
+                position = Some(vec3_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "light 块中字段 'position'", "vec3（如 0,2,0）", f.value.as_ref())
+                })?);
             }
+            "radius" => {
+                radius = Some(num_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "light 块中字段 'radius'", "正数字", f.value.as_ref())
+                })?);
+            }
+            "edge_u" => {
+                edge_u = Some(vec3_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "light 块中字段 'edge_u'", "vec3（如 1,0,0）", f.value.as_ref())
+                })?);
+            }
+            "edge_v" => {
+                edge_v = Some(vec3_of(f.value.as_ref()).ok_or_else(|| {
+                    type_err(f.line, "light 块中字段 'edge_v'", "vec3（如 0,0,1）", f.value.as_ref())
+                })?);
+            }
+            _ => unreachable!("字段白名单已先行校验"),
         }
     }
+    // 位置光的必填字段：缺一即报错，不允许「声明了 kind 却回落到缺省位置」。
+    if kind == "sphere" && (position.is_none() || radius.is_none()) {
+        return Err(err_at(
+            light.line,
+            "[P1027] light kind sphere 需要 position 与 radius\n  建议：position(0,2,0) radius 1".to_string(),
+        ));
+    }
+    if kind == "rect" && (position.is_none() || edge_u.is_none() || edge_v.is_none()) {
+        return Err(err_at(
+            light.line,
+            "[P1027] light kind rect 需要 position / edge_u / edge_v\n  建议：position(0,2,0) edge_u(1,0,0) edge_v(0,0,1)".to_string(),
+        ));
+    }
+    if let Some(r) = radius {
+        if !(r.is_finite() && r > 0.0) {
+            return Err(err_at(light.line, format!("[P1028] light.radius 必须为正数（得到 {}）", r)));
+        }
+    }
+    let pos: Vec3 = position.unwrap_or(Vec3::new(0.0, 2.0, 0.0));
+    let eu: Vec3 = edge_u.unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let ev: Vec3 = edge_v.unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+
     let id: NodeId = b.alloc_id();
     let mut node: Node = Node::new(id, StructureId::RadiativeTransfer, Composition::Feed);
+    node.params.set("light_kind", ParamValue::Str(kind.to_string()));
     node.params.set("dir_x", ParamValue::F32(direction.x));
     node.params.set("dir_y", ParamValue::F32(direction.y));
     node.params.set("dir_z", ParamValue::F32(direction.z));
@@ -1974,6 +2433,16 @@ fn build_light(b: &mut V2Builder, light: &LightV2Ast, si: usize) -> Result<NodeI
     node.params.set("color_g", ParamValue::F32(color.1 as f32 / 255.0));
     node.params.set("color_b", ParamValue::F32(color.2 as f32 / 255.0));
     node.params.set("intensity", ParamValue::F32(intensity));
+    node.params.set("pos_x", ParamValue::F32(pos.x));
+    node.params.set("pos_y", ParamValue::F32(pos.y));
+    node.params.set("pos_z", ParamValue::F32(pos.z));
+    node.params.set("radius", ParamValue::F32(radius.unwrap_or(1.0)));
+    node.params.set("edge_u_x", ParamValue::F32(eu.x));
+    node.params.set("edge_u_y", ParamValue::F32(eu.y));
+    node.params.set("edge_u_z", ParamValue::F32(eu.z));
+    node.params.set("edge_v_x", ParamValue::F32(ev.x));
+    node.params.set("edge_v_y", ParamValue::F32(ev.y));
+    node.params.set("edge_v_z", ParamValue::F32(ev.z));
     b.graph.add_node(node).expect("递增 id 不应重复");
     b.block_nodes.insert((si, "light", light.name.clone()), id);
     Ok(id)

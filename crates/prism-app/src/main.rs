@@ -203,6 +203,7 @@ fn run_demo() -> std::io::Result<()> {
     // ---- 1. 场景组装 ------------------------------------------------------
     // 红色球体置于原点，相机在半径 8 的水平圆轨道上环绕；光源为暖色方向光。
     let scene: Scene = Scene {
+        spheres: Vec::new(),
         radius: 1.0,
         orbit_center: Vec3::new(0.0, 0.0, 0.0),
         orbit_radius: 8.0,
@@ -215,6 +216,7 @@ fn run_demo() -> std::io::Result<()> {
             direction: Vec3::new(1.0, -1.0, -0.5).normalize(),
             color: Vec3::new(1.0, 244.0 / 255.0, 230.0 / 255.0), // #fff4e6，与黄金示例逐位一致
             intensity: 3.0,
+            kind: prism_core::LightKind::Directional,
         }],
         camera: Camera {
             eye: Vec3::new(0.0, 0.0, -8.0),

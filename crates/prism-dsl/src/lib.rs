@@ -756,22 +756,58 @@ mod tests {
         );
     }
 
+    /// V3.1.1：旧断言 `error_second_sphere_rejected` 把「至多一个球」的
+    /// 能力缺陷固化成了规格，现换成更强的正向断言——三个球必须**各自**
+    /// 持有独立球心 / 半径 / 材质，且声明顺序即装配顺序。
     #[test]
-    fn error_second_sphere_rejected() {
-        // 语义约束：scene 目前最多支持一个 sphere。
+    fn v311_multiple_spheres_compile_with_independent_geometry() {
+        let out = compile(concat!(
+            "scene \"x\" {\n",
+            "  sphere a {\n",
+            "    center -2,0,0\n",
+            "    radius 1.0\n",
+            "    material { albedo #ff0000 roughness 0.2 metalness 0.1 }\n",
+            "  }\n",
+            "  sphere b {\n",
+            "    center 0,1,0\n",
+            "    radius 2.0\n",
+            "    material { albedo #00ff00 roughness 0.7 }\n",
+            "  }\n",
+            "  sphere c {\n",
+            "    center 2,0,0\n",
+            "    radius 0.5\n",
+            "  }\n",
+            "}\n",
+        ))
+        .expect("多个 sphere 应编译成功（V3.1.1 起允许）");
+        assert_eq!(out.scene.spheres.len(), 3, "三个 sphere 应逐一装配");
+        // 球心独立。
+        assert!((out.scene.spheres[0].center - prism_math::Vec3::new(-2.0, 0.0, 0.0)).length() < 1e-6);
+        assert!((out.scene.spheres[1].center - prism_math::Vec3::new(0.0, 1.0, 0.0)).length() < 1e-6);
+        assert!((out.scene.spheres[2].center - prism_math::Vec3::new(2.0, 0.0, 0.0)).length() < 1e-6);
+        // 半径独立，且按声明顺序。
+        assert_eq!(out.scene.spheres[0].radius, 1.0);
+        assert_eq!(out.scene.spheres[1].radius, 2.0);
+        assert_eq!(out.scene.spheres[2].radius, 0.5);
+        // 材质独立（a 红 / b 绿 / c 未声明 ⇒ 缺省白）。
+        assert!((out.scene.spheres[0].material.albedo - prism_math::Vec3::new(1.0, 0.0, 0.0)).length() < 1e-6);
+        assert!((out.scene.spheres[1].material.albedo - prism_math::Vec3::new(0.0, 1.0, 0.0)).length() < 1e-6);
+        assert!((out.scene.spheres[2].material.albedo - prism_math::Vec3::new(1.0, 1.0, 1.0)).length() < 1e-6);
+        assert!((out.scene.spheres[0].material.roughness - 0.2).abs() < 1e-6);
+        assert!((out.scene.spheres[1].material.roughness - 0.7).abs() < 1e-6);
+        assert!((out.scene.spheres[0].material.metalness - 0.1).abs() < 1e-6);
+        // 唯一事实源：装配层读到的球体列表与声明逐字一致。
+        assert_eq!(out.scene.sphere_descs(), out.scene.spheres);
+    }
+
+    /// 铁律反向断言：允许多个球 **不等于** 放松字段校验。DSL 声明了但
+    /// 引擎不认识的字段必须在解析期报错，禁止静默忽略、禁止登记后丢掉。
+    #[test]
+    fn v311_sphere_unknown_field_still_rejected() {
         expect_err(
-            concat!(
-                "scene \"x\" {\n",
-                "  sphere a {\n",
-                "    radius 1.0\n",
-                "  }\n",
-                "  sphere b {\n",
-                "    radius 2.0\n",
-                "  }\n",
-                "}\n"
-            ),
-            5,
-            "sphere",
+            "scene \"x\" {\n  sphere a {\n    radius 1\n    bogus 3\n  }\n}\n",
+            4,
+            "未知字段",
         );
     }
 
@@ -1083,13 +1119,26 @@ mod tests {
             "  audio { music { bpm 120 gain 0.8 duck 12 } }\n",
             "}\n",
             "scene \"第二幕\" {\n",
-            "  stage3d { camera c2 { orbit { center 1,0,0 radius 6 } fov 45 } sdf b2 { kind box } }\n",
+            "  stage3d { camera c2 { orbit { center 1,0,0 radius 6 } fov 45 } sdf b2 { kind box half_extents 1,1,1 } }\n",
             "  sim cloth { grid 16 stiffness 0.9 damping 0.02 force wind { strength 2 direction(1,0,0) } noise { scale 0.1 } }\n",
             "}\n",
             "transition \"cut1\" { from \"开场\" to \"第二幕\" duration 0.5s kind crossfade }\n",
             "output { resolution 640x360 format png }\n"
         );
         let out: CompileV2Output = compile_v2(src).expect("全块语法黄金示例应编译成功");
+
+        // 【V3.1.1 旧断言升级】原示例里 `sdf b2 { kind box }` 是「box 尚未
+        // 支持」时代的占位声明（只写一个 kind）。现在 box 真实出片，必须有
+        // 尺寸；补上 half_extents，并换成更强断言：尺寸参数确实落到节点上。
+        let b2 = out.scenes[1]
+            .node_ids
+            .iter()
+            .filter_map(|id| out.graph.node(*id))
+            .find(|n| n.params.get("kind") == Some(&ParamValue::Str("box".to_string())))
+            .expect("第二幕的 box 节点应在渲染消费面");
+        assert!((f32_param(b2, "half_extents_x") - 1.0).abs() < 1e-6);
+        assert!((f32_param(b2, "half_extents_y") - 1.0).abs() < 1e-6);
+        assert!((f32_param(b2, "half_extents_z") - 1.0).abs() < 1e-6);
 
         // 文档级参数：movie → 产物；theme / packs 登记。
         assert_eq!(out.title, "测试影片");
@@ -1193,9 +1242,12 @@ mod tests {
         assert!((f32_param(light_node, "dir_y") - (-1.0)).abs() < 1e-6);
         assert!((f32_param(light_node, "dir_z") - (-0.5)).abs() < 1e-6);
         assert!((f32_param(light_node, "intensity") - 3.0).abs() < 1e-6);
-        // s1 的 render 消费面清单：camera + sdf + material + text + particles
-        // + compose = 6（light / post / audio 节点已排除）。
-        assert_eq!(s1.node_ids.len(), 6, "render 消费面不含 audio/post/light 节点");
+        // 【V3.1.1 旧断言升级】原断言把 light 与 audio/post 一起排除出消费面
+        // （6 个节点），这正是「写灯没用」的装配层根因。现在 light 是渲染
+        // 真实消费的光源节点 ⇒ camera + sdf + material + light + text +
+        // particles + compose = 7；audio / post 仍只由各块 Info 登记。
+        assert_eq!(s1.node_ids.len(), 7, "V3.1.1：light 进消费面，audio/post 仍排除");
+        assert!(s1.node_ids.contains(&light_node.id), "light 节点必须在消费面清单里");
 
         // 命名通道：字段级关键帧 + 顶层 anim + expr + sim force。
         assert_eq!(out.channels.len(), 4, "title.x / cam.orbit / boost / force strength");
@@ -2102,19 +2154,22 @@ mod tests {
 
     #[test]
     fn v2_light_block_projects_source_node() {
-        // 断点 C：light 投影 S8 源项节点（「light = 场景源项 g」）——direction
-        // 逐分量透传不归一（v1 纪律）、color / 255 归一化（C17）、intensity
-        // 原值。light 无独立 Info：经节点图可见，不在 node_ids。
+        // 【V3.1.1 旧断言升级】原断言 `s.node_ids.is_empty()` 把「light 不进
+        // render 消费面」固化成正确行为 —— 那正是用户投诉「DSL 写的光源会被
+        // 忽略」的装配层根因（`build_stage3d` 把 light id 塞进 deferred）。
+        // 现在 light 必须进 node_ids，故换成**更强**断言：进消费面 + 结构 +
+        // 逐字段透传 + 灯型标记 + 位置光参数全部落地。
         let src = concat!(
             "// prism-dsl 1\n",
             "scene \"s\" { stage3d { light key { direction(1,-1,-0.5) color #fff4e6 intensity 3 } } }\n"
         );
         let out: CompileV2Output = compile_v2(src).expect("light 块应编译成功");
         let s = &out.scenes[0];
-        assert!(s.node_ids.is_empty(), "stage3d 仅 light：render 消费面为空");
+        assert_eq!(s.node_ids.len(), 1, "V3.1.1：light 节点必须进渲染消费面");
         let order = out.graph.topo_order().expect("图应可拓扑排序");
         assert_eq!(order.len(), 1, "light 节点入图");
-        let node = out.graph.node(order[0]).expect("light 节点应在图中");
+        assert_eq!(s.node_ids[0], order[0], "消费面节点与图中节点一致");
+        let node = out.graph.node(s.node_ids[0]).expect("light 节点应在图中");
         assert!(matches!(node.structure, StructureId::RadiativeTransfer));
         assert!(matches!(node.composition, prism_core::node::Composition::Feed));
         assert!((f32_param(node, "dir_x") - 1.0).abs() < 1e-6);
@@ -2124,6 +2179,16 @@ mod tests {
         assert!((f32_param(node, "color_r") - 1.0).abs() < 1e-6);
         assert!((f32_param(node, "color_g") - 244.0 / 255.0).abs() < 1e-4);
         assert!((f32_param(node, "color_b") - 230.0 / 255.0).abs() < 1e-4);
+        assert_eq!(
+            node.params.get("light_kind"),
+            Some(&ParamValue::Str("directional".to_string())),
+            "缺省 directional 必须落成可被 render 消费的灯型标记"
+        );
+        // 位置光参数也必须落地（render 的 resolve_light 逐项读回）。
+        assert!((f32_param(node, "pos_y") - 2.0).abs() < 1e-6);
+        assert!((f32_param(node, "radius") - 1.0).abs() < 1e-6);
+        assert!((f32_param(node, "edge_u_x") - 1.0).abs() < 1e-6);
+        assert!((f32_param(node, "edge_v_z") - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2134,7 +2199,14 @@ mod tests {
         let out: CompileV2Output = compile_v2(src).expect("空 light 块应编译成功");
         let order = out.graph.topo_order().expect("图应可拓扑排序");
         assert_eq!(order.len(), 1);
-        let node = out.graph.node(order[0]).expect("light 节点应在图中");
+        // V3.1.1 更强断言：空 light 块也必须进消费面（否则「写灯没用」）。
+        assert_eq!(out.scenes[0].node_ids.len(), 1, "缺省灯节点必须进渲染消费面");
+        let node = out.graph.node(out.scenes[0].node_ids[0]).expect("light 节点应在图中");
+        assert_eq!(
+            node.params.get("light_kind"),
+            Some(&ParamValue::Str("directional".to_string())),
+            "kind 缺省 directional"
+        );
         assert!((f32_param(node, "dir_x") - 1.0).abs() < 1e-6);
         assert!((f32_param(node, "dir_y") - (-1.0)).abs() < 1e-6);
         assert!((f32_param(node, "dir_z") - (-0.5)).abs() < 1e-6);
@@ -2146,8 +2218,10 @@ mod tests {
 
     #[test]
     fn v2_light_material_coexist_node_ids_boundary() {
-        // material 与 light 同为 S8：material 进 node_ids（render 已支持），
-        // light 不进（render 的 S8 分支只认 albedo_r，源项节点会误报 R5010）。
+        // 【V3.1.1 旧断言升级】原断言把「light 不进 node_ids」当成 S8 共存的
+        // 边界，实质是固化了消费面缺口。现在 material 与 light 同为 S8 但由
+        // `albedo_r` / `light_kind` 两个互斥参数分流，二者**都**必须进消费面；
+        // 换成更强断言：两个节点都在 node_ids、各自带可识别标记、顺序确定。
         let src = concat!(
             "// prism-dsl 1\n",
             "scene \"s\" { stage3d {\n",
@@ -2157,15 +2231,78 @@ mod tests {
         );
         let out: CompileV2Output = compile_v2(src).expect("material + light 应编译成功");
         let s = &out.scenes[0];
-        assert_eq!(s.node_ids.len(), 1, "node_ids 只含 material");
+        assert_eq!(s.node_ids.len(), 2, "material 与 light 都必须进渲染消费面");
         let mat = out.graph.node(s.node_ids[0]).expect("material 节点应在图中");
-        assert!(mat.params.get("albedo_r").is_some(), "render 认 S8 + albedo_r");
+        assert!(mat.params.get("albedo_r").is_some(), "material 由 albedo_r 识别");
+        let lt = out.graph.node(s.node_ids[1]).expect("light 节点应在图中");
+        assert!(lt.params.get("light_kind").is_some(), "light 由 light_kind 识别");
+        assert!(mat.params.get("light_kind").is_none(), "两个 S8 子形态互斥，不得混淆");
+        assert!(lt.params.get("albedo_r").is_none(), "两个 S8 子形态互斥，不得混淆");
         let order = out.graph.topo_order().expect("图应可拓扑排序");
         assert_eq!(order.len(), 2, "material + light 两节点入图");
-        assert!(
-            !s.node_ids.contains(&order[1]) || order[1] == s.node_ids[0],
-            "light 节点不在 node_ids"
+    }
+
+    /// V3.1.1 铁律反向断言：任何「声明了但渲染侧不支持」的灯型 / 字段必须
+    /// 在编译期报错，禁止静默忽略、禁止登记后丢掉。
+    #[test]
+    fn v311_light_kind_and_field_whitelist_is_enforced() {
+        let wrap = |body: &str| -> String {
+            format!("// prism-dsl 1\nscene \"s\" {{ stage3d {{ {body} }} }}\n")
+        };
+        // 未知 kind
+        let e = compile_v2(&wrap("light x { kind laser }"))
+            .expect_err("未实现的灯型必须报错");
+        assert!(e.message.contains("P1002"), "实际：{e}");
+        assert!(e.message.contains("建议："), "必须给修复建议：{e}");
+        // environment 是底层 W2 占位，声明它等于静默忽略 ⇒ 明确拒绝
+        let e = compile_v2(&wrap("light x { kind environment }"))
+            .expect_err("environment 是 W2 占位，必须报错");
+        assert!(e.message.contains("P1002"), "实际：{e}");
+        assert!(e.message.contains("W2 占位"), "应说明拒绝原因：{e}");
+        // ambient 不收 direction（该字段对它无意义）
+        let e = compile_v2(&wrap("light x { kind ambient direction(1,0,0) }"))
+            .expect_err("ambient 上的 direction 是越权字段，必须报错");
+        assert!(e.message.contains("P1002"), "实际：{e}");
+        // sphere 缺必填 position / radius
+        let e = compile_v2(&wrap("light x { kind sphere }"))
+            .expect_err("sphere 灯缺 position/radius 必须报错");
+        assert!(e.message.contains("P1027"), "实际：{e}");
+        // rect 缺必填 position / edge_u / edge_v
+        let e = compile_v2(&wrap("light x { kind rect position(0,2,0) }"))
+            .expect_err("rect 灯缺 edge_u/edge_v 必须报错");
+        assert!(e.message.contains("P1027"), "实际：{e}");
+        // 负 radius
+        let e = compile_v2(&wrap("light x { kind sphere position(0,2,0) radius -1 }"))
+            .expect_err("负半径必须报错");
+        assert!(e.message.contains("P1028"), "实际：{e}");
+    }
+
+    /// V3.1.1 五类灯型的参数逐一落地（缺 environment：编译期拒绝）。
+    #[test]
+    fn v311_light_kinds_project_all_fields() {
+        let src = concat!(
+            "// prism-dsl 1\n",
+            "scene \"s\" { stage3d {\n",
+            "  light amb { kind ambient color #112233 intensity 0.4 }\n",
+            "  light sph { kind sphere position(1,2,3) radius 2.5 color #ffffff intensity 2 }\n",
+            "  light rec { kind rect position(0,3,0) edge_u(2,0,0) edge_v(0,0,2) intensity 1.5 }\n",
+            "} }\n"
         );
+        let out: CompileV2Output = compile_v2(src).expect("三类位置光应编译成功");
+        let s = &out.scenes[0];
+        assert_eq!(s.node_ids.len(), 3, "三盏灯都进消费面");
+        let amb = out.graph.node(s.node_ids[0]).expect("ambient 节点");
+        assert_eq!(amb.params.get("light_kind"), Some(&ParamValue::Str("ambient".to_string())));
+        let sph = out.graph.node(s.node_ids[1]).expect("sphere 节点");
+        assert_eq!(sph.params.get("light_kind"), Some(&ParamValue::Str("sphere".to_string())));
+        assert!((f32_param(sph, "pos_x") - 1.0).abs() < 1e-6);
+        assert!((f32_param(sph, "pos_y") - 2.0).abs() < 1e-6);
+        assert!((f32_param(sph, "pos_z") - 3.0).abs() < 1e-6);
+        assert!((f32_param(sph, "radius") - 2.5).abs() < 1e-6);
+        let rec = out.graph.node(s.node_ids[2]).expect("rect 节点");
+        assert_eq!(rec.params.get("light_kind"), Some(&ParamValue::Str("rect".to_string())));
+        assert!((f32_param(rec, "edge_u_x") - 2.0).abs() < 1e-6);
+        assert!((f32_param(rec, "edge_v_z") - 2.0).abs() < 1e-6);
     }
 
     #[test]

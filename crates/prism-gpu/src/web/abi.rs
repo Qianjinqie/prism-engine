@@ -7376,6 +7376,7 @@ fn scene_request(scene: usize) -> SceneRenderRequest {
             aspect: w as f32 / h as f32,
         },
         lights: vec![crate::LightReq {
+            kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
             direction: Vec3::new(-0.3, -0.4, -1.0),
             color: Vec3::new(1.0, 0.96, 0.9),
             intensity: 1.0,
@@ -7472,6 +7473,7 @@ fn scene_request_v3(
             aspect: w as f32 / h as f32,
         },
         lights: vec![crate::LightReq {
+            kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
             direction: Vec3::new(-0.3, -0.4, -1.0),
             color: Vec3::new(1.0, 0.96, 0.9),
             intensity: 1.0,

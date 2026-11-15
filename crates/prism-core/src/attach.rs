@@ -440,6 +440,32 @@ impl StrandDesc {
     }
 }
 
+/// 轴对齐盒体（V3.1.1 新几何，DSL `sdf kind box`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxDesc {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub material: crate::Material,
+}
+
+/// 平面（V3.1.1 新几何，DSL `sdf kind plane`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaneDesc {
+    pub point: Vec3,
+    pub normal: Vec3,
+    /// `None` = 无限平面；`Some(h)` = 以 point 为中心边长 2h 的切片。
+    pub half_extent: Option<f32>,
+    pub material: crate::Material,
+}
+
+/// 抛物面（V3.1.1 新几何，DSL `sdf kind paraboloid`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParaboloidDesc {
+    pub k: f32,
+    pub r_max: f32,
+    pub material: crate::Material,
+}
+
 /// 场景附加能力集合（[`crate::Scene::attach`] 的类型）。
 ///
 /// **`Default` 全空 ⇒ 与加字段前的 `Scene` 逐字节同帧**（判据 P1）。
@@ -457,6 +483,10 @@ pub struct SceneAttach {
     pub textures: Vec<TextureDesc>,
     /// 毛发股（每股一个 Mesh + 该股自己的纤维标架）。
     pub strands: Vec<StrandDesc>,
+    /// V3.1.1：盒体 / 平面 / 抛物面（DSL `sdf` 新 kind 的装配落点）。
+    pub boxes: Vec<BoxDesc>,
+    pub planes: Vec<PlaneDesc>,
+    pub paraboloids: Vec<ParaboloidDesc>,
     /// V2.5-B1：`config.ocio` 路径（色彩管理，非 rt 几何）。
     ///
     /// `None` ⇒ 沿用既有 ACES 路径，**逐字节不变**。该字段由 `prism-app`
@@ -476,6 +506,9 @@ impl SceneAttach {
             && self.instances.is_empty()
             && self.textures.is_empty()
             && self.strands.is_empty()
+            && self.boxes.is_empty()
+            && self.planes.is_empty()
+            && self.paraboloids.is_empty()
     }
 
     /// 附加能力条数合计（诊断 / 日志用）。
@@ -486,6 +519,9 @@ impl SceneAttach {
             + self.instances.len()
             + self.textures.len()
             + self.strands.len()
+            + self.boxes.len()
+            + self.planes.len()
+            + self.paraboloids.len()
     }
 }
 

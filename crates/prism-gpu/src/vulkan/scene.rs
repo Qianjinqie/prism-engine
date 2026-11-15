@@ -196,6 +196,7 @@ pub(crate) fn self_test_request() -> SceneRenderRequest {
             aspect: 1.0,
         },
         lights: vec![LightReq {
+            kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
             direction: prism_math::Vec3::new(0.0, 0.0, -1.0),
             color: prism_math::Vec3::new(1.0, 1.0, 1.0),
             intensity: 1.0,

@@ -256,11 +256,11 @@ pub const CAPABILITY_ROWS: &[CapabilityRow] = &[
         ["name", "family", "bitdepth", "allocation", "isdata", "to_reference",
          "from_reference"], "L3", "",
         "W2-E-07", "crates/prism-math/src/ocio.rs:667", CapFamily::Engineering),
-    row!("E-8", "crates/prism-dsl/src/codegen.rs:364",
+    row!("E-8", "crates/prism-dsl/src/codegen.rs:389",
         ["title", "width", "height", "fps", "duration", "format", "scenes",
          "transitions", "graph", "channels", "packs", "theme", "fonts", "formulas",
          "wiring"],
-        "L2", "", "W2-E-08", "crates/prism-dsl/src/codegen.rs:364", CapFamily::Engineering),
+        "L2", "", "W2-E-08", "crates/prism-dsl/src/codegen.rs:389", CapFamily::Engineering),
     row!("E-9", "crates/prism-infra/src/mcp.rs:33",
         ["name", "description", "input_schema"], "L2", "",
         "W2-E-09", "crates/prism-infra/src/mcp.rs:33", CapFamily::Engineering),
@@ -310,6 +310,8 @@ pub fn platform_ids() -> BTreeSet<String> {
 }
 
 /// 39 行参数全集总数：W1 实录 225；W2 因 E-8 新增 `wiring` 装配字段（引擎侧真实扩容）变为 226。
+/// V3.1.1：v1 多球装配使 `CompileV2Output` 定义行由 364 后移到 389，
+/// E-8 的 api_path / anchor 随之重定位；门禁仍强制该行是公开 API 定义行，判据未放宽。
 pub fn total_param_count() -> usize {
     CAPABILITY_ROWS.iter().map(|r| r.api_params.len()).sum()
 }

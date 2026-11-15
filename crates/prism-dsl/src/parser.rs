@@ -337,7 +337,7 @@ impl Parser {
         Ok(DocumentAst { scene, timeline, aesthetic, output })
     }
 
-    /// scene 块：`scene 字符串 { (sphere | camera | light)* }`。
+    /// scene 块：`scene 字符串 { (sphere* | camera? | light*) }`（V3.1.1 起 sphere 可多个）。
     fn parse_scene(&mut self) -> Result<SceneAst, DslError> {
         let name: String = match self.bump() {
             Some(Token { tok: Tok::Str(s), .. }) => s,
@@ -350,7 +350,8 @@ impl Parser {
             None => return Err(err_at(self.eof_line(), "期望 scene 名称，但文件已结束")),
         };
         self.expect_punct(Tok::LBrace, "{")?;
-        let mut sphere: Option<SphereAst> = None;
+        // V3.1.1：球体改为列表，允许多个 sphere（各球独立球心 / 半径 / 材质）。
+        let mut spheres: Vec<SphereAst> = Vec::new();
         let mut camera: Option<CameraAst> = None;
         let mut lights: Vec<LightAst> = Vec::new();
         loop {
@@ -373,12 +374,7 @@ impl Parser {
             };
             // 扩展点：未来加 mesh 时在此新增 `"mesh" => ...` 分支即可。
             match kw.as_str() {
-                "sphere" => {
-                    if sphere.is_some() {
-                        return Err(err_at(line, "scene 目前最多支持一个 sphere（出现第二个）"));
-                    }
-                    sphere = Some(self.parse_sphere()?);
-                }
+                "sphere" => spheres.push(self.parse_sphere()?),
                 "camera" => {
                     if camera.is_some() {
                         return Err(err_at(line, "scene 目前最多支持一个 camera（出现第二个）"));
@@ -394,13 +390,14 @@ impl Parser {
                 }
             }
         }
-        Ok(SceneAst { name, sphere, camera, lights })
+        Ok(SceneAst { name, spheres, camera, lights })
     }
 
-    /// sphere 块：`sphere 标识 { radius 数字 material块? }`（radius 必填）。
+    /// sphere 块：`sphere 标识 { center x,y,z? radius 数字 material块? }`（radius 必填）。
     fn parse_sphere(&mut self) -> Result<SphereAst, DslError> {
         let (name, _) = self.expect_ident("sphere 名称（标识符）")?;
         self.expect_punct(Tok::LBrace, "{")?;
+        let mut center: Option<Vec3> = None;
         let mut radius: Option<f32> = None;
         let mut material: Option<MaterialAst> = None;
         // 仅在遇到 '}' 时赋值（break 前必然赋值，编译器可静态判定）。
@@ -416,6 +413,12 @@ impl Parser {
                     break;
                 }
                 Tok::Ident(field) => match field.as_str() {
+                    "center" => {
+                        if center.is_some() {
+                            return Err(err_at(t.line, "sphere 块中字段 'center' 重复出现"));
+                        }
+                        center = Some(self.parse_vec3("sphere.center 的 vec3 值")?);
+                    }
                     "radius" => {
                         if radius.is_some() {
                             return Err(err_at(t.line, "sphere 块中字段 'radius' 重复出现"));
@@ -431,7 +434,7 @@ impl Parser {
                     other => {
                         return Err(err_at(
                             t.line,
-                            format!("sphere 块中未知字段 '{}'（允许：radius / material）", other),
+                            format!("sphere 块中未知字段 '{}'（允许：center / radius / material）", other),
                         ));
                     }
                 },
@@ -449,7 +452,7 @@ impl Parser {
                 return Err(err_at(close_line, format!("sphere '{}' 缺少必填字段 'radius'", name)));
             }
         };
-        Ok(SphereAst { name, radius, material })
+        Ok(SphereAst { name, center, radius, material })
     }
 
     /// material 块：`material { (albedo 颜色)? (roughness 数字)? (metalness 数字)? }`。

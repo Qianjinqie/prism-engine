@@ -155,6 +155,7 @@ fn trisoup_request(w: u32, h: u32, tris: Vec<prism_geometry::bvh::Triangle>) -> 
             aspect: w as f32 / h as f32,
         },
         lights: vec![LightReq {
+            kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
             direction: Vec3::new(0.0, 0.0, -1.0),
             color: Vec3::new(1.0, 1.0, 1.0),
             intensity: 1.0,

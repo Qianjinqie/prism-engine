@@ -651,6 +651,7 @@ fn scene_from_graph(graph: &Graph, cone: &BTreeSet<NodeId>) -> Scene {
         Vec3::new(0.3, -1.0, 0.6)
     };
     let mut scene: Scene = Scene {
+        spheres: Vec::new(),
         radius: 0.35 + 0.9 * h(0),
         orbit_center: center,
         orbit_radius,

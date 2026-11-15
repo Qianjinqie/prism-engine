@@ -2402,6 +2402,7 @@ mod tests {
                 aspect: w as f32 / h as f32,
             },
             lights: vec![LightReq {
+                kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, -1.0),
                 color: Vec3::new(1.0, 1.0, 1.0),
                 intensity: 1.0,
@@ -2686,6 +2687,7 @@ mod tests {
 
         // 非单位方向 ⇒ 编码时归一化（与 CPU 的 normalize 同值）。
         let l2 = vec![LightReq {
+            kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
             direction: Vec3::new(0.0, 0.0, -3.0),
             color: Vec3::new(1.0, 1.0, 1.0),
             intensity: 2.0,

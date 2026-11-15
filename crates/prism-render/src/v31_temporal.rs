@@ -758,6 +758,7 @@ mod tests {
             height: h,
             camera: CameraReq { eye, target: Vec3::new(0.0, 0.0, 0.0), fov: 50f32.to_radians(), aspect: w as f32 / h as f32 },
             lights: vec![LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(1.0, -1.0, -0.5).normalize(),
                 color: Vec3::new(1.0, 244.0 / 255.0, 230.0 / 255.0),
                 intensity: 3.0,

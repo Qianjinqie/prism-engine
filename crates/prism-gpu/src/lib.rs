@@ -46,8 +46,8 @@ pub mod shaders;
 pub mod scene_req;
 
 pub use scene_req::{
-    DisplaceSlotReq, HairReq, InstanceReq, MediumBoxReq, MeshReq, SceneGeoReq, StrandReq,
-    TextureReq,
+    BoxReq, DisplaceSlotReq, HairReq, InstanceReq, MediumBoxReq, MeshReq, ParaboloidReq,
+    PlaneReq, SceneGeoReq, StrandReq, TextureReq,
 };
 pub mod scene_abi;
 pub mod instance;
@@ -373,12 +373,79 @@ pub struct CameraReq {
     pub aspect: f32,
 }
 
-/// A single directional light source.
+/// 灯型（V3.1.1，请求侧同构影子类型）。
+///
+/// 与 `prism_core::LightKind` / `prism_rt::Light` 的五个变体一一对应。
+/// `prism-gpu` 不得反引 `prism-core`（会成环），故此处保有一份同构描述，
+/// 由 `prism-render::build_render_request` 逐变体搬运（漏接会编译不过）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LightKindReq {
+    /// 方向光（缺省）：用 `direction` / `color` / `intensity`。
+    #[default]
+    Directional,
+    /// 均匀环境光：逃逸背景辐亮度，用 `color` / `intensity`。
+    Ambient,
+    /// 矩形面光：中心 + 两条半边向量。
+    Rect { center: Vec3, edge_u: Vec3, edge_v: Vec3 },
+    /// 发光球：球心 + 半径。
+    Sphere { center: Vec3, radius: f32 },
+    /// HDR 环境贴图句柄（底层 W2 占位；DSL 编译期以 P1002 拒绝该 kind）。
+    Environment { map: u32 },
+}
+
+/// 一盏光源（V3.1.1 起携带灯型）。
 #[derive(Debug, Clone)]
 pub struct LightReq {
     pub direction: Vec3,
     pub color: Vec3,
     pub intensity: f32,
+    /// 灯型；缺省方向光（保持 V3.1 之前的单方向光语义）。
+    pub kind: LightKindReq,
+}
+
+/// 把一盏灯解析成 CPU 参考着色的三元组：
+/// `(入射方向, 有效辐照度颜色, 与法线无关的附加环境项)`。
+///
+/// V3.1.1：位置光（`Sphere` / `Rect`）以场景原点为参考点解析方向与距离衰减，
+/// 于是「改 position / radius / edge → 出片像素变」是结构性结果而非特判；
+/// rt 默认档由 `prism_rt::Light` 的 NEE 用真实命中点采样，两档语义同源、
+/// 都是确定性纯函数。
+///
+/// `Environment` 在底层 `prism-rt` 是 W2 占位（不参与计算），DSL 编译期已
+/// 以 P1002 拒绝该 kind，故本分支在产品链路上不可达。
+pub fn resolve_cpu_light(light: &LightReq) -> (Vec3, Vec3, Vec3) {
+    let zero: Vec3 = Vec3::splat(0.0);
+    let base: Vec3 = light.color * light.intensity;
+    let len2 = |v: Vec3| v.x * v.x + v.y * v.y + v.z * v.z;
+    let d2_dir: f32 = len2(light.direction);
+    let ldir_default: Vec3 = if d2_dir.is_finite() && d2_dir > 1e-12 {
+        light.direction.normalize()
+    } else {
+        Vec3::new(0.0, -1.0, 0.0)
+    };
+    match light.kind {
+        LightKindReq::Directional => (ldir_default, base, zero),
+        LightKindReq::Ambient => (ldir_default, zero, base),
+        LightKindReq::Sphere { center, radius } => {
+            let d2: f32 = len2(center);
+            let r: f32 = radius.max(0.0);
+            let r2: f32 = r * r;
+            let falloff: f32 = r2 / (d2 + r2 + 1e-6);
+            let ldir: Vec3 = if d2 > 1e-12 { center * (1.0 / d2.sqrt()) } else { ldir_default };
+            (ldir, base * falloff, zero)
+        }
+        LightKindReq::Rect { center, edge_u, edge_v } => {
+            let cx: f32 = edge_u.y * edge_v.z - edge_u.z * edge_v.y;
+            let cy: f32 = edge_u.z * edge_v.x - edge_u.x * edge_v.z;
+            let cz: f32 = edge_u.x * edge_v.y - edge_u.y * edge_v.x;
+            let area: f32 = 4.0 * (cx * cx + cy * cy + cz * cz).sqrt();
+            let d2: f32 = len2(center);
+            let falloff: f32 = area / (d2 + area + 1e-6);
+            let ldir: Vec3 = if d2 > 1e-12 { center * (1.0 / d2.sqrt()) } else { ldir_default };
+            (ldir, base * falloff, zero)
+        }
+        LightKindReq::Environment { .. } => (ldir_default, zero, zero),
+    }
 }
 
 /// 球材质四张贴图句柄的槽数（= [`scene_abi::TEXMAP_SLOTS`]）。
@@ -893,12 +960,11 @@ impl CpuRefBackend {
                     let ambient = Vec3::splat(0.08);
                     let mut acc = Vec3::splat(0.0);
                     for light in &req.lights {
-                        let ldir = light.direction.normalize();
-                        let lint = light.intensity;
-                        let lcolor = light.color;
+                        // V3.1.1：按灯型解析（方向光 / 环境光 / 矩形面光 / 发光球）。
+                        let (ldir, radiance, ambient_extra) = resolve_cpu_light(light);
                         let diff = dot(n_shade, ldir).max(0.0);
-                        // albedo * (ambient + diff * intensity * color)
-                        let term = ambient + lcolor * (diff * lint);
+                        // albedo * (ambient + 灯型附加环境项 + diff * 有效辐照度)
+                        let term = ambient + ambient_extra + radiance * diff;
                         let mut contrib = vmul(albedo, term);
                         if use_pbr {
                             let h = (ldir + view).normalize();
@@ -911,7 +977,7 @@ impl CpuRefBackend {
                             let spec = f0 * (spec_lobe * rough_factor);
                             let diffuse = albedo * (1.0 - metalness);
                             let diff_contrib = vmul(diffuse, term);
-                            let spec_contrib = vmul(spec, lcolor * (diff * lint));
+                            let spec_contrib = vmul(spec, radiance * diff);
                             contrib = diff_contrib + spec_contrib;
                         }
                         acc = acc + contrib;
@@ -933,8 +999,10 @@ impl CpuRefBackend {
                     let ambient = Vec3::splat(0.08);
                     let mut acc = Vec3::splat(0.0);
                     for light in &req.lights {
-                        let diff = dot(n, light.direction.normalize()).max(0.0);
-                        let term = ambient + light.color * (diff * light.intensity);
+                        // V3.1.1：与球分支同一套灯型解析，不静默忽略灯型字段。
+                        let (ldir, radiance, ambient_extra) = resolve_cpu_light(light);
+                        let diff = dot(n, ldir).max(0.0);
+                        let term = ambient + ambient_extra + radiance * diff;
                         acc = acc + vmul(albedo, term);
                     }
                     color = acc;
@@ -945,8 +1013,10 @@ impl CpuRefBackend {
                     let ambient = Vec3::splat(0.08);
                     let mut acc = Vec3::splat(0.0);
                     for light in &req.lights {
-                        let diff = dot(n, light.direction.normalize()).max(0.0);
-                        let term = ambient + light.color * (diff * light.intensity);
+                        // V3.1.1：与球分支同一套灯型解析，不静默忽略灯型字段。
+                        let (ldir, radiance, ambient_extra) = resolve_cpu_light(light);
+                        let diff = dot(n, ldir).max(0.0);
+                        let term = ambient + ambient_extra + radiance * diff;
                         acc = acc + vmul(albedo, term);
                     }
                     color = acc;
@@ -1062,6 +1132,7 @@ mod tests {
                 aspect: 32.0 / 18.0,
             },
             lights: vec![LightReq {
+                kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, -1.0),
                 color: Vec3::new(1.0, 1.0, 1.0),
                 intensity: 1.0,
@@ -1181,6 +1252,7 @@ mod framebuffer_bounds {
                 aspect: 1.0,
             },
             lights: vec![LightReq {
+                kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, -1.0),
                 color: Vec3::new(1.0, 1.0, 1.0),
                 intensity: 1.0,

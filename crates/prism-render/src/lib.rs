@@ -17,9 +17,9 @@
 //! 的 RGBA16F 半精度帧缓冲。
 
 use prism_gpu::{
-    AestheticReq, CameraReq, DisplaceSlotReq, Framebuffer, GpuDevice, HairReq, InstanceReq,
-    LightReq, MediumBoxReq, MeshReq, SceneGeoReq, SceneRenderRequest, SphereReq, StrandReq,
-    TextureReq,
+    AestheticReq, BoxReq, CameraReq, DisplaceSlotReq, Framebuffer, GpuDevice, HairReq,
+    InstanceReq, LightKindReq, LightReq, MediumBoxReq, MeshReq, ParaboloidReq, PlaneReq,
+    SceneGeoReq, SceneRenderRequest, SphereReq, StrandReq, TextureReq,
 };
 use prism_core::Scene;
 
@@ -88,17 +88,25 @@ pub fn build_render_request(
             direction: light.direction,
             color: light.color,
             intensity: light.intensity,
+            kind: light_kind_to_req(light.kind),
         })
         .collect();
 
-    let spheres: Vec<SphereReq> = vec![SphereReq {
-        center: scene.orbit_center,
-        radius: scene.radius,
-        albedo: scene.material.albedo,
-        roughness: scene.material.roughness,
-        metalness: scene.material.metalness,
-        maps: prism_gpu::NO_MAPS,
-    }];
+    // V3.1.1 多球接线：逐球翻译 `Scene::sphere_descs()`，各球独立球心 /
+    // 半径 / 材质。空集由 core 侧语义方法合成既有单球 ⇒ 旧文件逐字节同帧；
+    // 装配层只有这一条翻译路径，不按场景形态分流。
+    let spheres: Vec<SphereReq> = scene
+        .sphere_descs()
+        .iter()
+        .map(|s| SphereReq {
+            center: s.center,
+            radius: s.radius,
+            albedo: s.material.albedo,
+            roughness: s.material.roughness,
+            metalness: s.material.metalness,
+            maps: prism_gpu::NO_MAPS,
+        })
+        .collect();
 
     let aesthetic: AestheticReq = AestheticReq {
         teal_orange: scene.aesthetic.teal_orange,
@@ -132,6 +140,24 @@ pub fn build_render_request(
 ///
 /// 判据 P3（`crates/prism-render/tests/t0_product_path.rs`）在源码层再查一遍：
 /// 六个能力在 `translate_scene` 里各有非空分支。
+/// `prism_core::LightKind` → 请求侧 `LightKindReq`（V3.1.1 逐变体搬运）。
+///
+/// 手写 `match` 而不是自动映射：core 新增灯型时这里**编译不过**，从而杜绝
+/// 「DSL 声明了灯型、装配层登记后丢掉」这一类静默缺口。
+pub fn light_kind_to_req(kind: prism_core::LightKind) -> LightKindReq {
+    match kind {
+        prism_core::LightKind::Directional => LightKindReq::Directional,
+        prism_core::LightKind::Ambient => LightKindReq::Ambient,
+        prism_core::LightKind::Rect { center, edge_u, edge_v } => {
+            LightKindReq::Rect { center, edge_u, edge_v }
+        }
+        prism_core::LightKind::Sphere { center, radius } => {
+            LightKindReq::Sphere { center, radius }
+        }
+        prism_core::LightKind::Environment { map } => LightKindReq::Environment { map },
+    }
+}
+
 pub fn build_geo_request(scene: &Scene) -> SceneGeoReq {
     let a = &scene.attach;
     let media: Vec<MediumBoxReq> = a
@@ -197,7 +223,51 @@ pub fn build_geo_request(scene: &Scene) -> SceneGeoReq {
             },
         })
         .collect();
-    SceneGeoReq { media, meshes, instance_geoms, instances, textures, strands }
+    let boxes: Vec<BoxReq> = a
+        .boxes
+        .iter()
+        .map(|b| BoxReq {
+            center: b.center,
+            half_extents: b.half_extents,
+            albedo: b.material.albedo,
+            roughness: b.material.roughness,
+            metalness: b.material.metalness,
+        })
+        .collect();
+    let planes: Vec<PlaneReq> = a
+        .planes
+        .iter()
+        .map(|p| PlaneReq {
+            point: p.point,
+            normal: p.normal,
+            half_extent: p.half_extent,
+            albedo: p.material.albedo,
+            roughness: p.material.roughness,
+            metalness: p.material.metalness,
+        })
+        .collect();
+    let paraboloids: Vec<ParaboloidReq> = a
+        .paraboloids
+        .iter()
+        .map(|q| ParaboloidReq {
+            k: q.k,
+            r_max: q.r_max,
+            albedo: q.material.albedo,
+            roughness: q.material.roughness,
+            metalness: q.material.metalness,
+        })
+        .collect();
+    SceneGeoReq {
+        media,
+        meshes,
+        instance_geoms,
+        instances,
+        textures,
+        strands,
+        boxes,
+        planes,
+        paraboloids,
+    }
 }
 
 /// 渲染整段视频：按 `fps` 在 `[0, duration]` 区间均匀采样若干帧。
@@ -496,6 +566,7 @@ mod tests {
         use prism_core::{Aesthetic, Camera, Light, Material};
         use prism_math::Vec3;
         Scene {
+            spheres: Vec::new(),
             radius: 1.0,
             orbit_center: Vec3::new(0.0, 0.0, 0.0),
             orbit_radius: 4.0,
@@ -603,6 +674,7 @@ mod tests {
         use prism_core::{Aesthetic, Camera, Light, Material};
         use prism_math::Vec3;
         Scene {
+            spheres: Vec::new(),
             radius: 1.0,
             orbit_center: Vec3::new(0.0, 0.0, 0.0),
             orbit_radius: 3.0,

@@ -204,6 +204,7 @@ fn wavefront_as_scene_request(
                 .lights
                 .iter()
                 .map(|l| crate::LightReq {
+                    kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                     direction: l.position,
                     color: l.color,
                     intensity: l.radius,
@@ -610,6 +611,7 @@ mod tests {
                 aspect: 16.0 / 9.0,
             },
             lights: vec![crate::LightReq {
+                kind: crate::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, -1.0),
                 color: Vec3::new(1.0, 1.0, 1.0),
                 intensity: 1.0,

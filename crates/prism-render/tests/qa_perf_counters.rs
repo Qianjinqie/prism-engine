@@ -48,6 +48,7 @@ const FRAMES: usize = (FPS as f32 * DUR).ceil() as usize; // 8
 /// 固定场景：轨道红球 + 斜主光（与 lib.rs `orbit_scene` 同源，保证确定性）。
 fn fixed_scene() -> Scene {
     Scene {
+        spheres: Vec::new(),
         radius: 1.0,
         orbit_center: Vec3::new(0.0, 0.0, 0.0),
         orbit_radius: 3.0,

@@ -27,19 +27,24 @@ pub(crate) struct DocumentAst {
     pub(crate) output: Option<OutputAst>,
 }
 
-/// scene 块。语义约束：至多一个 sphere、一个 camera；light 可多个。
+/// scene 块。V3.1.1：可声明**多个** sphere（各球独立球心 / 半径 /
+/// 材质）；camera 至多一个；light 可多个。
 pub(crate) struct SceneAst {
     /// 场景名（暂不参与编译产物，保留给未来诊断 / 多场景导出）。
     pub(crate) name: String,
-    pub(crate) sphere: Option<SphereAst>,
+    /// 球体列表，声明顺序即装配顺序（确定性）。
+    pub(crate) spheres: Vec<SphereAst>,
     pub(crate) camera: Option<CameraAst>,
     pub(crate) lights: Vec<LightAst>,
 }
 
 /// sphere 条目。
 pub(crate) struct SphereAst {
-    /// 条目名（暂不参与编译产物，保留给未来多物体扩展）。
+    /// 条目名（诊断定位用；同名不报错，按声明顺序装配）。
     pub(crate) name: String,
+    /// 世界空间球心。`None` = DSL 未声明 ⇒ codegen 回落到 `orbit_center`
+    /// （既有单球摆放口径，逐字节保持 v1 行为）；`Some` = 显式球心。
+    pub(crate) center: Option<Vec3>,
     pub(crate) radius: f32,
     pub(crate) material: Option<MaterialAst>,
 }

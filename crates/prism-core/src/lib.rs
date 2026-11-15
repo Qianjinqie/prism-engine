@@ -43,6 +43,9 @@
 // T0 产品路径接线：场景附加能力（介质 / 网格 / 实例 / 纹理 / 毛发 / 位移槽）。
 // 空 ⇒ 与加字段前逐字节同帧（判据 P1）。
 pub mod attach;
+/// V3.1.1 新几何描述（DSL `sdf kind box/plane/paraboloid` 的 core 侧落点），
+/// 从 `attach` 提到 crate 根，供装配层以 `prism_core::BoxDesc` 等短名构造。
+pub use attach::{BoxDesc, ParaboloidDesc, PlaneDesc};
 pub mod node;
 pub mod registry;
 pub mod graph;
@@ -117,18 +120,45 @@ impl Material {
     }
 }
 
-/// 方向光光源。
+/// 灯型（V3.1.1）。与 `prism_rt::Light` 的五个变体一一对应；
+/// 缺省 [`LightKind::Directional`] 保持 V3.1 之前的单方向光语义。
+///
+/// `Environment` 在底层 `prism_rt` 是 W2 占位（明确「不参与任何计算」），
+/// 故 DSL 层声明该型会直接报错，绝不静默忽略。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LightKind {
+    /// 方向光：用 `direction` / `color` / `intensity`。
+    #[default]
+    Directional,
+    /// 均匀环境光：逃逸背景辐亮度，用 `color` / `intensity`。
+    Ambient,
+    /// 矩形面光：中心 + 两条半边向量。
+    Rect { center: Vec3, edge_u: Vec3, edge_v: Vec3 },
+    /// 发光球：球心 + 半径。
+    Sphere { center: Vec3, radius: f32 },
+    /// HDR 环境贴图句柄（底层 W2 占位，DSL 拒绝）。
+    Environment { map: u32 },
+}
+
+/// 一盏光源（V3.1.1 起携带灯型）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Light {
     pub direction: Vec3,
     pub color: Vec3,
     pub intensity: f32,
+    /// 灯型；缺省方向光。
+    pub kind: LightKind,
 }
 
 impl Light {
-    /// 以给定方向、颜色、强度构造光源。
+    /// 以给定方向、颜色、强度构造**方向光**（旧签名，逐字节兼容）。
     pub fn new(direction: Vec3, color: Vec3, intensity: f32) -> Self {
-        Self { direction, color, intensity }
+        Self { direction, color, intensity, kind: LightKind::Directional }
+    }
+
+    /// 以给定灯型构造光源（V3.1.1 多灯型入口）。
+    pub fn with_kind(direction: Vec3, color: Vec3, intensity: f32, kind: LightKind) -> Self {
+        Self { direction, color, intensity, kind }
     }
 }
 
@@ -162,10 +192,39 @@ impl Aesthetic {
     }
 }
 
+/// 场景中的一个球体（V3.1.1 多球接线）。
+///
+/// 每球独立持有球心 / 半径 / 材质，不再由 `Scene::radius` 这一个全局标量
+/// 统一决定。DSL 的多个 `sphere` 块 / 多个 `sdf kind sphere` 一一翻译到
+/// 本结构，最终由 `prism-render::build_render_request` 逐球生成 `SphereReq`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphereDesc {
+    /// 世界空间球心。
+    pub center: Vec3,
+    /// 球半径（非正数在翻译层按「不命中」跳过，与既有口径一致）。
+    pub radius: f32,
+    /// 该球自己的材质（反照率 / 粗糙度 / 金属度）。
+    pub material: Material,
+}
+
+impl SphereDesc {
+    /// 以球心、半径、材质构造一个球体描述。
+    pub fn new(center: Vec3, radius: f32, material: Material) -> Self {
+        Self { center, radius, material }
+    }
+}
+
 /// 一个完整的、以时间参数化的 Prism 场景。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub radius: f32,
+    /// V3.1.1：场景中的多个球体（各球独立球心 / 半径 / 材质）。
+    ///
+    /// **空集的结构性缺省**：沿用 `radius` / `material` 在 `orbit_center`
+    /// 处的既有单球语义，与 `SceneAttach::default()` 全空 ⇒ 逐字节同帧
+    /// 是同一套版本契约（既有的 30 余处 `Scene` 字面量不因此改变出片）。
+    /// 非空时 `build_render_request` 逐球翻译，不再只造一个球。
+    pub spheres: Vec<SphereDesc>,
     pub orbit_center: Vec3,
     pub orbit_radius: f32,
     pub material: Material,
@@ -188,6 +247,23 @@ pub struct Scene {
     pub attach: SceneAttach,
 }
 
+impl Scene {
+    /// 本场景的球体列表（**唯一事实源**）。
+    ///
+    /// `spheres` 非空时逐字返回——每个球有自己的球心 / 半径 / 材质；
+    /// 为空时由既有的 `radius` / `material` / `orbit_center` 合成缺省单球。
+    /// 后者与 `SceneAttach::default()` 全空 ⇒ 逐字节同帧是同一套结构性
+    /// 缺省，保证既有的 `Scene` 字面量（v1 / 测试 / 示例）不因新增字段
+    /// 改变出片。装配层只调用本方法，不再自行判断场景形态。
+    pub fn sphere_descs(&self) -> Vec<SphereDesc> {
+        if self.spheres.is_empty() {
+            vec![SphereDesc::new(self.orbit_center, self.radius, self.material)]
+        } else {
+            self.spheres.clone()
+        }
+    }
+}
+
 impl Default for Scene {
     /// 中性缺省：零半径球、单盏强度 1 的白光、45° 相机、关后期、空附加能力。
     ///
@@ -196,6 +272,7 @@ impl Default for Scene {
     fn default() -> Self {
         Scene {
             radius: 0.0,
+            spheres: Vec::new(),
             orbit_center: Vec3::new(0.0, 0.0, 0.0),
             orbit_radius: 4.0,
             material: Material::new(Vec3::splat(0.8), 0.5, 0.0),
@@ -250,6 +327,7 @@ mod tests {
     /// 构造一个用于验证的样例场景：轨道半径 4，持续 10 秒。
     fn sample_scene() -> Scene {
         Scene {
+            spheres: Vec::new(),
             radius: 1.0,
             orbit_center: Vec3::new(0.0, 0.0, 0.0),
             orbit_radius: 4.0,

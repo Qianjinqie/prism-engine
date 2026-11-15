@@ -439,6 +439,7 @@ fn consumed_post_chain_applies_to_rendered_frame_deterministically() {
     let compile: CompileV2Output = compile_v2(SRC_ALL).expect("应编译");
     let got: SceneConsumption = consume_scene(&compile, 0).expect("应可消费");
     let scene: Scene = Scene {
+        spheres: Vec::new(),
         radius: 1.0,
         orbit_center: Vec3::new(0.0, 0.0, 0.0),
         orbit_radius: 4.0,

@@ -56,14 +56,15 @@
 //! 在 1080p 上约 400 万次小分配——已知开销，W1 之后按需消掉，本波不动。
 
 use prism_core::EvalCtx;
-use prism_gpu::{CameraReq, Framebuffer, GpuDevice, SceneRenderRequest};
+use prism_gpu::{CameraReq, Framebuffer, GpuDevice, LightKindReq, LightReq, SceneRenderRequest};
 use prism_math::Vec3;
 use prism_rt::bsdf::Bsdf;
 use prism_rt::camera::Camera as RtCamera;
 use prism_rt::displace::{tessellate_displace, RuntimeDisplace};
 use prism_rt::hair_scatter::{HairGeometry, HairScatter};
 use prism_rt::integrator::{
-    Aabb as RtAabb, Light, MaterialKind, MediumRegion, RenderParams, Scene as RtScene, Sphere,
+    Aabb as RtAabb, Light, MaterialKind, MediumRegion, Paraboloid, Plane, RenderParams,
+    Scene as RtScene, Sphere,
 };
 use prism_rt::instance::Instance;
 use prism_rt::media::{HomogeneousMedium, Medium};
@@ -282,6 +283,73 @@ impl GpuDevice for RtBackend {
 ///
 /// 公开导出是为了让 QA 能直接对"翻译产物"下断言（T3 要证明每股一个 Mesh、
 /// 每股自己的标架），而不是只能隔着像素猜。生产路径只走 [`RtBackend::render_scene`]。
+/// 请求侧灯列表 → `prism_rt` 五类灯的**唯一翻译函数**（V3.1.1）。
+///
+/// `translate_scene` 与 `movie.rs` 的 rt 波前路径共用本函数，保证「同一份
+/// DSL 灯声明，两条出片路径用同一组 `prism_rt::Light`」——旧缺陷正是两路
+/// 各写一份硬编码灯，导致 rt 路径少乘 π、`cos_theta_max` 也不一致。
+pub fn translate_lights(req_lights: &[LightReq]) -> Vec<Light> {
+    let mut out: Vec<Light> = Vec::with_capacity(req_lights.len());
+    for l in req_lights {
+        if !is_finite_vec(l.color) {
+            continue;
+        }
+        if !(l.intensity.is_finite() && l.intensity > 0.0) {
+            // 非正 / 非有限强度：物理上无意义，显式跳过而不是塞进 NEE 循环。
+            continue;
+        }
+        let radiance: Vec3 = l.color * (l.intensity * RT_INTENSITY_TO_RADIANCE);
+        let dir_len: f32 = l.direction.length();
+        let direction: Vec3 = if dir_len.is_finite() && dir_len > 0.0 {
+            l.direction * (1.0 / dir_len)
+        } else {
+            Vec3::new(0.0, -1.0, 0.0)
+        };
+        match l.kind {
+            LightKindReq::Directional => {
+                if !(dir_len.is_finite() && dir_len > 0.0) {
+                    continue; // 零长方向不构成方向光
+                }
+                out.push(Light::Directional {
+                    direction,
+                    radiance,
+                    cos_theta_max: RT_DIRECTIONAL_COS_MAX,
+                });
+            }
+            LightKindReq::Ambient => out.push(Light::Ambient { radiance }),
+            LightKindReq::Sphere { center, radius } => {
+                if !is_finite_vec(center) || !(radius.is_finite() && radius > 0.0) {
+                    continue;
+                }
+                out.push(Light::Sphere { center, radius, radiance });
+            }
+            LightKindReq::Rect { center, edge_u, edge_v } => {
+                if !is_finite_vec(center) || !is_finite_vec(edge_u) || !is_finite_vec(edge_v) {
+                    continue;
+                }
+                out.push(Light::Rect { center, edge_u, edge_v, radiance });
+            }
+            // 底层 W2 占位：DSL 编译期已用 P1002 拒绝 `kind environment`，
+            // 产品链路上本分支不可达；保留一一映射以免翻译层静默丢灯。
+            LightKindReq::Environment { map } => out.push(Light::Environment { map }),
+        }
+    }
+    out
+}
+
+/// 请求侧材质三元组 → `prism_rt::MaterialKind::Pbr`（球 / 盒 / 面 / 抛物面共用）。
+fn pbr_material(albedo: Vec3, metalness: f32, roughness: f32) -> MaterialKind {
+    MaterialKind::Pbr(Bsdf::new(
+        clamp01(albedo),
+        metalness.clamp(0.0, 1.0),
+        roughness.clamp(0.0, 1.0),
+        RT_DIELECTRIC_IOR,
+        0.0,
+        0.0,
+        Vec3::splat(RT_SSS_RADIUS),
+    ))
+}
+
 pub fn translate_scene(req: &SceneRenderRequest) -> RtScene {
     let mut scene: RtScene = RtScene::default();
     for s in &req.spheres {
@@ -293,36 +361,48 @@ pub fn translate_scene(req: &SceneRenderRequest) -> RtScene {
         if !is_finite_vec(s.center) {
             continue;
         }
-        let material: MaterialKind =
-            MaterialKind::Pbr(Bsdf::new(
-                clamp01(s.albedo),
-                s.metalness.clamp(0.0, 1.0),
-                s.roughness.clamp(0.0, 1.0),
-                RT_DIELECTRIC_IOR,
-                0.0,
-                0.0,
-                Vec3::splat(RT_SSS_RADIUS),
-            ));
+        let material: MaterialKind = pbr_material(s.albedo, s.metalness, s.roughness);
         scene.spheres.push((
             Sphere { center: s.center, radius: s.radius },
             material,
         ));
     }
-    for l in &req.lights {
-        let dir_len: f32 = l.direction.length();
-        if !(dir_len.is_finite() && dir_len > 0.0) || !is_finite_vec(l.color) {
+    // V3.1.1：灯型逐变体翻译（方向 / 环境 / 矩形面 / 发光球 / 环境贴图占位）。
+    // 与 rt 波前路径共用同一个函数，避免两路各写一份造成口径漂移。
+    scene.lights.extend(translate_lights(&req.lights));
+
+    // ---- V3.1.1 新几何：盒体 / 平面 / 抛物面 -------------------------------
+    // 三者都进 prism_rt::Scene 已有的同名 Vec，求交由 rt 侧实现；本层只搬运。
+    for b in &req.geo.boxes {
+        if !is_finite_vec(b.center) || !is_finite_vec(b.half_extents) {
             continue;
         }
-        if !(l.intensity.is_finite() && l.intensity > 0.0) {
-            // 非正 / 非有限强度：物理上无意义（会产出负辐亮度再被 clamp 掉），
-            // 显式跳过而不是把它当"0 强度灯"塞进 NEE 循环。
+        if !(b.half_extents.x > 0.0 && b.half_extents.y > 0.0 && b.half_extents.z > 0.0) {
+            continue; // 退化盒：无体积，rt 侧永不命中
+        }
+        let bounds = RtAabb::new(b.center - b.half_extents, b.center + b.half_extents);
+        scene.boxes.push((bounds, pbr_material(b.albedo, b.metalness, b.roughness)));
+    }
+    for p in &req.geo.planes {
+        if !is_finite_vec(p.point) || !is_finite_vec(p.normal) {
             continue;
         }
-        scene.lights.push(Light::Directional {
-            direction: l.direction * (1.0 / dir_len),
-            radiance: l.color * (l.intensity * RT_INTENSITY_TO_RADIANCE),
-            cos_theta_max: RT_DIRECTIONAL_COS_MAX,
-        });
+        if let Some(h) = p.half_extent {
+            if !(h.is_finite() && h > 0.0) {
+                continue;
+            }
+        }
+        let plane = Plane::new(p.point, p.normal, p.half_extent);
+        scene.planes.push((plane, pbr_material(p.albedo, p.metalness, p.roughness)));
+    }
+    for q in &req.geo.paraboloids {
+        if !(q.k.is_finite() && q.k > 0.0 && q.r_max.is_finite() && q.r_max > 0.0) {
+            continue;
+        }
+        scene.paraboloids.push((
+            Paraboloid { k: q.k, r_max: q.r_max },
+            pbr_material(q.albedo, q.metalness, q.roughness),
+        ));
     }
 
     // ---- 分支 1/6：纹理表（必须在网格之前：位移槽要采样它）-----------------
@@ -677,6 +757,7 @@ mod tests {
                 aspect: w as f32 / h as f32,
             },
             lights: vec![LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, -1.0),
                 color: Vec3::new(1.0, 1.0, 1.0),
                 intensity: 3.0,
@@ -805,6 +886,7 @@ mod tests {
                 aspect: 1.0,
             },
             lights: vec![LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 1.0, 0.0),
                 color: Vec3::new(1.0, 1.0, 1.0),
                 intensity: 3.0,
@@ -911,16 +993,19 @@ mod tests {
         let mut req: SceneRenderRequest = red_sphere_request(8, 6);
         req.lights = vec![
             LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, 0.0),
                 color: Vec3::splat(1.0),
                 intensity: 1.0,
             },
             LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.0, 0.0, -1.0),
                 color: Vec3::splat(1.0),
                 intensity: -2.0,
             },
             LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(f32::NAN, 0.0, -1.0),
                 color: Vec3::splat(1.0),
                 intensity: 1.0,

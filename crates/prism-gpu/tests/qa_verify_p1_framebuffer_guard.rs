@@ -30,6 +30,7 @@ fn scene_req(width: u32, height: u32) -> SceneRenderRequest {
             aspect: width as f32 / height.max(1) as f32,
         },
         lights: vec![LightReq {
+            kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
             direction: Vec3::new(1.0, -1.0, -0.5),
             color: Vec3::new(1.0, 0.96, 0.9),
             intensity: 3.0,

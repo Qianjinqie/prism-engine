@@ -143,11 +143,13 @@ fn sphere_scene(w: u32, h: u32, aesthetic: AestheticReq) -> SceneRenderRequest {
         },
         lights: vec![
             LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(0.3, -0.6, 1.0),
                 color: Vec3::new(1.0, 0.95, 0.85),
                 intensity: 1.4,
             },
             LightReq {
+                kind: prism_gpu::LightKindReq::Directional, // V3.1.1：结构性缺省
                 direction: Vec3::new(-0.8, 0.4, 0.6),
                 color: Vec3::new(0.35, 0.55, 0.95),
                 intensity: 0.9,
