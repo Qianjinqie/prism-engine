@@ -1,7 +1,7 @@
 //! ζ(s) 求值（V3.2 · P0-d）：欧拉乘积 + Dirichlet η 解析延拓 + 极点渐近。
 //!
 //! # 策略与常量（架构 §3.4；全部写死，禁止口头）
-//! - [`ZETA_EULER_TERMS`] = 4096：欧拉乘积素数个数（Re(s) 较大时用）；
+//! - [`ZETA_EULER_TERMS`] = 4096：公开欧拉乘积函数的固定素数个数（不作为统一入口分派）；
 //! - [`ZETA_ETA_TERMS`] = 8192：η 欧拉变换的项数预算（差分表长度）；
 //! - [`ZETA_TOL_ABS`] = 1e-9：内部停机容差（相邻部分和差模长）；
 //! - [`ZETA_POLE_GUARD`] = 1e-6：|s−1| 小于此值走极点渐近式；
@@ -15,6 +15,11 @@
 //! Dirichlet η 解析延拓（Q1 范围），不引入 Riemann–Siegel（P1）。8192 作为
 //! 差分表项数预算保留；对照误差实测 ζ(0.5)=6.7e-16、零点模长 3.0e-15。
 //! 该细化已记入 CHANGELOG（G4：留名 + 变更记录，不改判据）。
+//!
+//! 统一入口 [`zeta`] 以 η 延拓为全定义域主路径：η 欧拉变换在 `s=2` 的对照误差
+//! 明显优于固定 4096 素数欧拉截断，且覆盖 `1 < Re(s)` 高虚部区域；保留公开
+//! [`zeta_euler`] 作为欧拉乘积函数与既有对照入口，但不再参与统一入口分派，
+//! 避免私自阈值导致 `1.05 < Re(s) < 2` 高虚部点收敛不足。
 //!
 //! 全程 `prism-math::det_*` + `Complex64`（禁系统超越函数库）；素数表确定性埃氏筛；
 //! 固定升序左折叠；纯函数无缓存（G2）。
@@ -33,8 +38,6 @@ pub const ZETA_POLE_GUARD: f64 = 1e-6;
 pub const EULER_GAMMA: f64 = 0.577215664901533;
 /// η 欧拉变换实际有效阶数（对 |Im(s)| ≤ 30 足够 5e-6；受 8192 预算约束）。
 const ZETA_ETA_ORDER: usize = 512;
-/// 欧拉乘积适用阈值（Re(s) > 此值用乘积，否则用 η 延拓）。
-const EULER_RE_THRESHOLD: f64 = 1.05;
 
 /// 确定性埃氏筛：前 `count` 个素数（升序，纯函数；无随机无缓存）。
 fn sieve_primes(count: usize) -> Vec<u32> {
@@ -132,21 +135,21 @@ fn zeta_pole_asymptotic(s: Complex64) -> Complex64 {
     delta.reciprocal().add(Complex64::from_real(EULER_GAMMA))
 }
 
-/// 统一入口：按 Re(s) 与 |s−1| 分派，纯函数。
+/// 统一入口：按定义域与 |s−1| 分派，纯函数。
 ///
 /// - `|s−1| < 1e-6` → 极点渐近式（发散方向正确）；
-/// - `Re(s) > 1.05` → 欧拉乘积（4096 素数）；
-/// - `0 < Re(s) ≤ 1.05` → η 解析延拓（覆盖 s→1 与临界线）。
+/// - `0 < Re(s)` → η 解析延拓（全声明定义域主路径，含高虚部与临界线）；
+/// - `Re(s) ≤ 0` → NaN 复数（不在 P0 范围，诚实边界）。
+///
+/// 固定 4096 素数欧拉乘积保留为 [`zeta_euler`] 公开函数，但不再由统一入口分派：
+/// 在 `1.05 < Re(s) < 2` 且虚部较大时其截断误差不够，η 路径全定义域更准。
 pub fn zeta(s: Complex64) -> Complex64 {
     if s.sub(Complex64::ONE).abs() < ZETA_POLE_GUARD {
         return zeta_pole_asymptotic(s);
     }
-    if s.re > EULER_RE_THRESHOLD {
-        zeta_euler(s)
-    } else if s.re > 0.0 {
+    if s.re > 0.0 {
         zeta_eta(s)
     } else {
-        // Re(s) ≤ 0 不在 P0 范围：返回 NaN 复数（诚实边界，不静默猜测）。
         Complex64::new(f64::NAN, f64::NAN)
     }
 }

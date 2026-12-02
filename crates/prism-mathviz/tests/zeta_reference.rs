@@ -1,6 +1,6 @@
 //! V3.2 · T03 ζ 求值对照测试（架构 §3.4 验收判据）。
 //!
-//! - 五个固定点绝对误差 ≤ 5e-6；
+//! - 五个固定点 + 三个高虚部点绝对误差 ≤ 5e-6；
 //! - s→1 序列 |ζ| 严格递增且末值 > 50；
 //! - 同 s 两次求值逐位相同；
 //! - 零 libm（源码 grep 断言：求值路径无 f64::ln/exp/sin/cos/powf）。
@@ -54,6 +54,32 @@ fn zeta_at_half_matches_reference() {
     let want = -1.4603545088095868;
     assert!((z.re - want).abs() <= TOL, "ζ(0.5)={}, want {}", z.re, want);
     assert!(z.im.abs() <= TOL, "ζ(0.5) 虚部须近零");
+}
+
+/// 高虚部独立参考点（mpmath 1.3.0，mp.dps=50 计算后截断到 30 位）。
+/// 这些点覆盖 η 全定义域主路径，其中 `1.2+3.4i` 正是欧拉乘积阈值缺陷的回归点。
+#[test]
+fn zeta_high_imaginary_points_match_mpmath_50_digit_reference() {
+    let cases = [
+        (1.2, 3.4, 0.679129146743049736886216463189, -0.0453426904760034567909676945094),
+        (0.8, 10.0, 1.44627709259644720976750433505, -0.113501002163097577740593199928),
+        (1.5, 20.0, 0.847302932275553396690112098721, -0.435543472809474379878169087557),
+    ];
+    for (re, im, want_re, want_im) in cases {
+        let got = zeta(Complex64::new(re, im));
+        assert!(
+            (got.re - want_re).abs() <= TOL,
+            "ζ({re}+{im}i).re={} want={want_re}, err={}",
+            got.re,
+            (got.re - want_re).abs()
+        );
+        assert!(
+            (got.im - want_im).abs() <= TOL,
+            "ζ({re}+{im}i).im={} want={want_im}, err={}",
+            got.im,
+            (got.im - want_im).abs()
+        );
+    }
 }
 
 #[test]
