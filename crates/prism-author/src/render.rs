@@ -17,9 +17,15 @@ use prism_raster::scanline::FillRule;
 use prism_text::cache::GlyphCache;
 use prism_text::layout::{layout_text, Align, TextParams};
 use prism_text::presets::render_caption;
-use prism_text::raster::{blit_glyph, draw_glyphs};
+use prism_text::raster::{blit_glyph, draw_glyphs, render_glyph};
 use prism_text::ttf::Font;
 use prism_text::{font_bold, font_regular};
+use prism_text::math_ast::MathExpr;
+use prism_text::math_layout::{layout_math_with_features, MathParams, MathLayout};
+
+// V3.2 · P0-d：参数联动求值内核 + 数学组件（同源 &EvalContext）。
+use prism_mathviz::eval::{eval_all, EvalContext, ParamValue};
+use prism_mathviz::param::{ParamConsumer, ParamTrack, FormulaSource};
 
 use crate::easing::EasingKind;
 use crate::spec::{
@@ -1158,6 +1164,202 @@ pub(crate) fn counter_text(c: &CounterText, t: f32) -> String {
     format!("{}{}", c.prefix, body)
 }
 
+// ---------------------------------------------------------------------------
+// V3.2 · P0-d：参数联动四消费者（全部只读同一个 &EvalContext，同源）
+// ---------------------------------------------------------------------------
+
+/// 把 `MathLayout` 字形画到帧缓冲（公式标注消费者用）。
+///
+/// 走 `place_on_baseline`（数学 y 向上 → 设备 y 向下翻转）+ `render_glyph`
+/// + `blit_glyph`，复用 prism-text 确定性光栅；零新字体风险。
+fn draw_math_layout(
+    fbuf: &mut Fbuf16F,
+    font: &Font,
+    layout: &MathLayout,
+    x: f32,
+    baseline_y: f32,
+    color: [f32; 4],
+) {
+    // 直接遍历 MathLayout.glyphs（含 size），逐字光栅合成。
+    for g in &layout.glyphs {
+        let bmp = render_glyph(font, g.gid, g.size);
+        blit_glyph(fbuf, &bmp, x + g.x, baseline_y - g.y, color);
+    }
+    // 规则线（分数线 / 根号横线）必须一并画，复杂公式才完整可见。
+    for r in &layout.rules {
+        let py: f32 = baseline_y - r.y;
+        draw_line(
+            fbuf,
+            Point::new(x + r.x0, py),
+            Point::new(x + r.x1, py),
+            r.thickness,
+            color,
+        );
+    }
+}
+
+/// 多消费者分发（V3.2 · P0-d/P0-e 时序图 §4）：
+/// 所有消费者只读同一个 `&EvalContext`，并且直接调用 `prism-mathviz` 的组件
+/// 绘制完整视觉表达——不再画波浪线 / 小圆点等替代版。
+fn draw_param_consumers(
+    fbuf: &mut Fbuf16F,
+    pt: &ParamTrack,
+    ctx: &EvalContext,
+    env: f32,
+    font: &Font,
+    cache: &mut GlyphCache,
+) {
+    use prism_mathviz::components::{
+        Axes, AxisScale, ComplexPlane, GridSpec, MicroElement, NumAlign, RenderDim, Surface3D,
+        SurfaceFn, Table, TableCell, COLOR_CYAN, COLOR_FILL, COLOR_GOLD, COLOR_PURPLE,
+    };
+    use prism_mathviz::components::surface3d::default_view;
+    use prism_mathviz::render3d::ZBuffer;
+
+    let scalar_value = |id: u32| -> Option<f64> {
+        match ctx.get(id) {
+            Some(ParamValue::Scalar(v)) => Some(*v),
+            Some(ParamValue::Complex(z)) => Some(z.re),
+            _ => None,
+        }
+    };
+    let mut zbuf: ZBuffer = ZBuffer::new();
+
+    for c in &pt.consumers {
+        match c {
+            ParamConsumer::ComplexPlaneDot { id, viewport } => {
+                if ctx.complex(*id).is_none() {
+                    continue;
+                }
+                let vp = prism_mathviz::Viewport::new(
+                    viewport.0, viewport.1, viewport.2, viewport.3,
+                    viewport.4, viewport.5, viewport.6, viewport.7,
+                );
+                // 完整复平面：8×8 网格、Re/Im 轴、临界线、零点、向量、幅角弧、动点。
+                let mut plane = ComplexPlane::new(vp)
+                    .with_critical_line(0.5)
+                    .with_dot((0.0, 0.0));
+                plane.arg_arc = true;
+                plane.zeros = vec![
+                    (0.5, 14.1347251417),
+                    (0.5, 21.0220396388),
+                    (0.5, 25.0108575801),
+                ];
+                plane.render_with_context(fbuf, ctx, *id);
+            }
+            ParamConsumer::NumberHud { id, prefix, decimals, x, y, size, color } => {
+                if let Some(v) = scalar_value(*id) {
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let mut col = *color;
+                    col[3] *= env;
+                    let text = format!("{}{:.*}", prefix, *decimals as usize, v);
+                    draw_static(fbuf, font, &text, *size, col, *x, *y, 0.0, cache);
+                }
+            }
+            ParamConsumer::FormulaBadge { source, x, y, size, color } => {
+                let formula: Option<String> = match source {
+                    FormulaSource::Literal(s) => Some(s.clone()),
+                    FormulaSource::FromParam(id) => match ctx.get(*id) {
+                        Some(ParamValue::Formula(s)) => Some(s.clone()),
+                        _ => None,
+                    },
+                };
+                if let Some(src) = formula {
+                    if let Ok(expr) = MathExpr::parse(&src) {
+                        let params = MathParams { font_size: *size, ..MathParams::v32() };
+                        let layout = layout_math_with_features(font, &expr, &params);
+                        let mut col = *color;
+                        col[3] *= env;
+                        draw_math_layout(fbuf, font, &layout, *x, *y, col);
+                    }
+                }
+            }
+            ParamConsumer::Surface3DDeform { id, which, rect } => {
+                let s: f64 = match scalar_value(*id) {
+                    Some(v) if v.is_finite() => v,
+                    _ => continue,
+                };
+                let (rx, ry, rw, rh) = *rect;
+                let vp = prism_mathviz::Viewport::new(
+                    rx, ry, rw, rh, 0.0, 0.0, 0.0, 0.0,
+                );
+                let (micro_color, micro_width, micro_v) = match which {
+                    prism_mathviz::param::DeformKind::Amplitude => (COLOR_FILL, 0.08, 0.50),
+                    prism_mathviz::param::DeformKind::Frequency => (COLOR_PURPLE, 0.11, 0.35),
+                    prism_mathviz::param::DeformKind::Phase => (COLOR_CYAN, 0.14, 0.65),
+                };
+                let surface = Surface3D::new(
+                    default_view(vp),
+                    GridSpec { nu: 12, nv: 8, color: COLOR_GOLD },
+                    SurfaceFn {
+                        samples_u: 12,
+                        samples_v: 8,
+                        f: prism_mathviz::components::surface3d::demo_surface,
+                    },
+                )
+                .with_micro(MicroElement {
+                    u: (0.20 + s * 0.03).rem_euclid(1.0),
+                    v: micro_v,
+                    color: micro_color,
+                    width: micro_width,
+                })
+                .with_mode(RenderDim::Perspective3D);
+                surface.render_surface(fbuf, ctx, &mut zbuf);
+            }
+            ParamConsumer::Axes { id, rect } => {
+                let s: f64 = match scalar_value(*id) {
+                    Some(v) if v.is_finite() => v,
+                    _ => continue,
+                };
+                let (rx, ry, rw, rh) = *rect;
+                let vp = prism_mathviz::Viewport::new(rx, ry, rw, rh, 0.0, 10.0, 0.0, 10.0);
+                let axes = Axes::new(vp, AxisScale::Linear, AxisScale::Linear)
+                    .with_marker(s.rem_euclid(10.0));
+                axes.render_axes(fbuf);
+            }
+            ParamConsumer::Table { id, origin, col_w, row_h } => {
+                if col_w.len() < 3 {
+                    continue;
+                }
+                let s: f64 = match scalar_value(*id) {
+                    Some(v) if v.is_finite() => v,
+                    _ => continue,
+                };
+                let anchor: f32 = origin.0
+                    + col_w.iter().take(col_w.len() - 1).sum::<f32>()
+                    + col_w[col_w.len() - 1] * 0.55;
+                let zabs: f64 = ctx.scalar(prism_mathviz::param::PARAM_ZETA_ABS).unwrap_or(s);
+                let idx: usize = (s.round() as usize) % 3;
+                let num = |value: f64| TableCell::Number {
+                    value,
+                    decimals: 3,
+                    align: NumAlign { decimal_point_x: anchor },
+                };
+                let rows = vec![
+                    vec![TableCell::Text("param".into()), TableCell::Text("s".into()), num(s)],
+                    vec![TableCell::Text("zeta".into()), TableCell::Text("abs".into()), num(zabs)],
+                    vec![
+                        TableCell::Text("mode".into()),
+                        TableCell::Text("k".into()),
+                        TableCell::Number {
+                            value: idx as f64,
+                            decimals: 0,
+                            align: NumAlign { decimal_point_x: anchor },
+                        },
+                    ],
+                ];
+                Table::new(*origin, col_w.clone(), *row_h, rows)
+                    .with_highlight(idx, 2)
+                    .render_table(fbuf);
+            }
+        }
+    }
+}
+
+
+
 /// 绘制实时数值读数轨道（[`Track::Counter`] 的渲染实现）：
 /// 逐帧格式化 ASCII 文本后完全复用 [`draw_static`] 文本管线
 /// （`layout_text` 排版 + `GlyphCache` 位图缓存 + `draw_glyphs` 合成），
@@ -1807,12 +2009,12 @@ pub fn render_short_concat_faded_frames_each(
 
 // ---- 顶层渲染 ----
 
-/// 内部：把一支声明式短片渲染为逐帧 RGBA8 序列。
+/// 公开：把一支声明式短片逐帧渲染为 RGBA8 回调（V3.2 样片流式出片用）。
 ///
-/// 背景绘制、轨道绘制与帧循环全部收在 API 内部；产物为 `Vec<Vec<u8>>`，
-/// 每帧 `width×height×4` 字节（行主序 RGBA8），供 MP4 / AVI 两条封装共用。
+/// 背景绘制、轨道绘制与帧循环全部收在 API 内部；回调每次收到一帧
+/// `width×height×4` 字节（行主序 RGBA8），用完即归还，不驻留全片。
 /// 给定同一 `spec` 必得逐字节一致的帧序列（"黄金"确定性）。
-pub(crate) fn render_rgba_frames(spec: &ClipSpec) -> Vec<Vec<u8>> {
+pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8])) {
     let w = spec.width;
     let h = spec.height;
     let fps = spec.fps;
@@ -1825,14 +2027,32 @@ pub(crate) fn render_rgba_frames(spec: &ClipSpec) -> Vec<Vec<u8>> {
     let fbm = Fbm::new(2, 2.0, 0.5);
     let seed: u64 = 0x9E37_79B1;
 
-    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frame_count);
-
     // 帧循环被收进 API 内部。
     for fi in 0..frame_count {
         let t = fi as f32 / fps as f32; // 0 .. duration 秒
 
         let mut fbuf = Fbuf16F::new(w, h);
         paint_bg(&mut fbuf, t, &fbm, seed, &spec.background);
+
+        // V3.2 · P0-d：本帧唯一一次求值。先合并所有 Track::Param 的源采样与
+        // 表达式，构造一个 &EvalContext；四消费者只读同一快照（类型层面同源）。
+        // 冻结参数（ParamSource::Const）时 values 逐帧相同 ⇒ 画面逐帧一致。
+        let param_tracks: Vec<&ParamTrack> = spec
+            .tracks
+            .iter()
+            .filter_map(|tr| if let Track::Param(pt) = tr { Some(pt) } else { None })
+            .collect();
+        let eval_ctx: Option<EvalContext> = if param_tracks.is_empty() {
+            None
+        } else {
+            let mut sources: Vec<(prism_mathviz::ParamId, ParamValue)> = Vec::new();
+            let mut exprs: Vec<prism_mathviz::ParamExprDyn> = Vec::new();
+            for pt in &param_tracks {
+                sources.extend(pt.sample_sources(t as f64));
+                exprs.extend(pt.exprs.iter().cloned());
+            }
+            Some(eval_all(&sources, &exprs, t as f64, fi as u64))
+        };
 
         for track in &spec.tracks {
             match track {
@@ -1989,12 +2209,31 @@ pub(crate) fn render_rgba_frames(spec: &ClipSpec) -> Vec<Vec<u8>> {
                     }
                     draw_sequence(&mut fbuf, q, fi, fps, env, w, h);
                 }
+                Track::Param(pt) => {
+                    let env = fade_factor(t, pt.at, pt.in_sec, pt.out_sec, pt.out_at, spec.duration);
+                    if env <= 0.0 {
+                        continue;
+                    }
+                    // 四消费者只读同一个 &EvalContext（本帧求值一次，已在外层构造）。
+                    if let Some(ref ctx) = eval_ctx {
+                        draw_param_consumers(&mut fbuf, pt, ctx, env, &regular, &mut cache);
+                    }
+                }
             }
         }
 
-        frames.push(fbuf.to_framebuffer().pixels);
+        let pixels = fbuf.to_framebuffer().pixels;
+        on_frame(&pixels);
     }
+}
 
+/// 内部：把一支声明式短片渲染为逐帧 RGBA8 序列（收集式入口）。
+///
+/// 与 [`render_rgba_frames_each`] 共用同一帧循环；本函数保留既有测试与
+/// 小片入口，长片请走回调入口以规避 720p×4500 帧的 RGBA 驻留。
+pub(crate) fn render_rgba_frames(spec: &ClipSpec) -> Vec<Vec<u8>> {
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(spec.frame_count());
+    render_rgba_frames_each(spec, |frame| frames.push(frame.to_vec()));
     frames
 }
 
@@ -2383,5 +2622,384 @@ mod morph_track_tests {
             1.0,
             "硬切锚点前一刻仍满显"
         );
+    }
+}
+
+// ===========================================================================
+// V3.2 · P0-e：author 层端到端断言（公式输入 / 参数联动 / 旧公式兼容 / 确定性）
+// ===========================================================================
+
+#[cfg(test)]
+mod v32_param_e2e_tests {
+    use super::*;
+    use prism_mathviz::complex::Complex64;
+    use prism_mathviz::eval::{ParamExprDyn, ParamSource};
+    use prism_mathviz::param::{
+        DeformKind, ParamSpec, PARAM_FORMULA, PARAM_FORMULA_MATRIX, PARAM_S, PARAM_S_COMPLEX,
+        PARAM_ZETA, PARAM_ZETA_ABS,
+    };
+    use prism_text::math_layout::layout_math;
+
+    /// 构造单帧小型 clip（2fps × 0.5s ⇒ 1 帧），把参数轨挂上去。
+    fn clip_with(consumers: Vec<ParamConsumer>, s: f64) -> ClipSpec {
+        let mut pt = param_track(consumers, s);
+        pt.at = 0.0;
+        pt.in_sec = 0.0;
+        pt.out_sec = 0.0;
+        pt.out_at = None;
+        ClipSpec {
+            width: 160,
+            height: 100,
+            fps: 2,
+            duration: 0.5,
+            background: Background::DarkGlow,
+            jpeg_quality: 82,
+            tracks: vec![Track::Param(pt)],
+        }
+    }
+
+    /// 构造本帧唯一求值快照所需的数据：s 源 + 三个派生表达式。
+    ///
+    /// - `PARAM_S`：参数源常量（冻结单帧）；
+    /// - `PARAM_ZETA`：从 s 派生的复数（复平面动点读它）；
+    /// - `PARAM_FORMULA`：从 s 派生的公式串（公式标注读它，数值变 ⇒ 字形变）。
+    fn param_track(consumers: Vec<ParamConsumer>, s: f64) -> ParamTrack {
+        let mut pt = ParamTrack::new()
+            .with_param(ParamSpec::new(
+                PARAM_S,
+                "s",
+                ParamSource::Const(ParamValue::Scalar(s)),
+            ))
+            .with_expr(ParamExprDyn::new(PARAM_ZETA, |ctx| {
+                let sv: f64 = ctx.scalar(PARAM_S).unwrap_or(0.0);
+                ParamValue::Complex(Complex64::new(sv, 0.25 * sv + 0.5))
+            }))
+            .with_expr(ParamExprDyn::new(PARAM_S_COMPLEX, |ctx| {
+                let sv: f64 = ctx.scalar(PARAM_S).unwrap_or(0.0);
+                ParamValue::Complex(Complex64::new(sv, 1.0))
+            }))
+            .with_expr(ParamExprDyn::new(PARAM_ZETA_ABS, |ctx| {
+                let z = ctx.complex(PARAM_ZETA).unwrap_or(Complex64::ZERO);
+                ParamValue::Scalar(z.re * z.re + z.im * z.im)
+            }))
+            .with_expr(ParamExprDyn::new(PARAM_FORMULA, |ctx| {
+                let n: i32 = ctx.scalar(PARAM_S).unwrap_or(1.0).round().clamp(1.0, 6.0) as i32;
+                ParamValue::Formula(format!("x^{n}+y^{n}"))
+            }))
+            .with_expr(ParamExprDyn::new(PARAM_FORMULA_MATRIX, |ctx| {
+                let n: i32 = ctx.scalar(PARAM_S).unwrap_or(1.0).round().clamp(1.0, 6.0) as i32;
+                ParamValue::Formula(format!(
+                    r"\begin{{matrix}}\sqrt{{{n}}}&\left(\int_{{0}}^{{\infty}}x^{{{n}}}dx\right)\\\arg s&{n}^{{2}}\end{{matrix}}"
+                ))
+            }));
+        for c in consumers {
+            pt = pt.with_consumer(c);
+        }
+        pt
+    }
+
+    /// 四个消费者描述（同一个 `&EvalContext` 分发）。
+    fn all_consumers() -> Vec<ParamConsumer> {
+        vec![
+            ParamConsumer::ComplexPlaneDot {
+                id: PARAM_S_COMPLEX,
+                viewport: (10.0, 10.0, 140.0, 80.0, -2.0, 2.0, -2.0, 16.0),
+            },
+            ParamConsumer::NumberHud {
+                id: PARAM_S,
+                prefix: "s=".into(),
+                decimals: 2,
+                x: 80.0,
+                y: 26.0,
+                size: 22.0,
+                color: [1.0, 0.92, 0.55, 1.0],
+            },
+            ParamConsumer::FormulaBadge {
+                source: FormulaSource::FromParam(PARAM_FORMULA),
+                x: 80.0,
+                y: 70.0,
+                size: 28.0,
+                color: [0.75, 0.92, 1.0, 1.0],
+            },
+            ParamConsumer::Surface3DDeform {
+                id: PARAM_S,
+                which: DeformKind::Amplitude,
+                rect: (12.0, 12.0, 136.0, 70.0),
+            },
+            ParamConsumer::Axes {
+                id: PARAM_S,
+                rect: (10.0, 84.0, 140.0, 16.0),
+            },
+            ParamConsumer::Table {
+                id: PARAM_S,
+                origin: (10.0, 4.0),
+                col_w: vec![40.0, 40.0, 60.0],
+                row_h: 12.0,
+            },
+        ]
+    }
+
+    /// 公式输入改动必须改变出片字节（正向）；两次渲染同一公式必须逐字节一致（确定性）。
+    #[test]
+    fn formula_input_changes_rendered_mp4() {
+        let mk = |src: &str| {
+            ClipSpec {
+                width: 160,
+                height: 100,
+                fps: 2,
+                duration: 0.5,
+                background: Background::DarkGlow,
+                jpeg_quality: 82,
+                tracks: vec![Track::Param(
+                    ParamTrack::new().with_consumer(ParamConsumer::FormulaBadge {
+                        source: FormulaSource::Literal(src.into()),
+                        x: 80.0,
+                        y: 70.0,
+                        size: 28.0,
+                        color: [1.0; 4],
+                    }),
+                )],
+            }
+        };
+        let a = render_short(&mk("x^2+y^2"));
+        let b = render_short(&mk("x^3+y^3"));
+        let a_again = render_short(&mk("x^2+y^2"));
+        assert_eq!(&a[4..8], b"ftyp", "公式出片须为合法 MP4");
+        assert_eq!(&b[4..8], b"ftyp", "公式出片须为合法 MP4");
+        assert_ne!(a, b, "改公式输入必须改变出片字节（公式标注真实生效）");
+        assert_eq!(a, a_again, "同一公式两次出片必须逐字节一致");
+    }
+
+    /// 改参数 s：四个消费者在**同一帧**各自随 s 变（逐消费者独立断言）。
+    #[test]
+    fn param_s_changes_all_four_consumers_in_same_frame() {
+        let bg_spec = ClipSpec {
+            tracks: vec![],
+            ..clip_with(Vec::new(), 1.0)
+        };
+        let bg = render_rgba_frames(&bg_spec);
+        let cases = [
+            (
+                "复平面动点",
+                ParamConsumer::ComplexPlaneDot {
+                    id: PARAM_S_COMPLEX,
+                    viewport: (10.0, 10.0, 140.0, 80.0, -2.0, 2.0, -2.0, 16.0),
+                },
+            ),
+            (
+                "数字 HUD",
+                ParamConsumer::NumberHud {
+                    id: PARAM_S,
+                    prefix: "s=".into(),
+                    decimals: 2,
+                    x: 80.0,
+                    y: 26.0,
+                    size: 22.0,
+                    color: [1.0, 0.92, 0.55, 1.0],
+                },
+            ),
+            (
+                "公式标注",
+                ParamConsumer::FormulaBadge {
+                    source: FormulaSource::FromParam(PARAM_FORMULA),
+                    x: 80.0,
+                    y: 70.0,
+                    size: 28.0,
+                    color: [0.75, 0.92, 1.0, 1.0],
+                },
+            ),
+            (
+                "Surface3D 变形",
+                ParamConsumer::Surface3DDeform {
+                    id: PARAM_S,
+                    which: DeformKind::Amplitude,
+                    rect: (12.0, 12.0, 136.0, 70.0),
+                },
+            ),
+            (
+                "坐标轴探针",
+                ParamConsumer::Axes {
+                    id: PARAM_S,
+                    rect: (10.0, 84.0, 140.0, 16.0),
+                },
+            ),
+            (
+                "三线数表",
+                ParamConsumer::Table {
+                    id: PARAM_S,
+                    origin: (10.0, 4.0),
+                    col_w: vec![40.0, 40.0, 60.0],
+                    row_h: 12.0,
+                },
+            ),
+        ];
+        for (name, consumer) in cases {
+            let f1 = render_rgba_frames(&clip_with(vec![consumer.clone()], 1.0))[0].clone();
+            let f2 = render_rgba_frames(&clip_with(vec![consumer], 2.0))[0].clone();
+            assert_ne!(f1, bg[0], "{name} 必须在场（与纯背景不同）");
+            assert_ne!(f2, bg[0], "{name} 必须在场（与纯背景不同）");
+            assert_ne!(f1, f2, "改参数 s 必须让 {name} 在同帧改变");
+        }
+        // 四消费者同时挂在同一轨：同帧整体必随 s 变（同源求值链路闭环）。
+        let all1 = render_rgba_frames(&clip_with(all_consumers(), 1.0))[0].clone();
+        let all2 = render_rgba_frames(&clip_with(all_consumers(), 2.0))[0].clone();
+        assert_ne!(all1, all2, "四消费者同源同帧：改 s 必须改变整帧");
+    }
+
+    /// 旧公式逐字节兼容：V3.1.2 默认排版与 V3.2 全能力排版对同一旧公式给出
+    /// 完全相同的布局结构与像素（新能力靠新 AST / 显式 feature 隔离）。
+    #[test]
+    fn legacy_formula_layout_and_pixels_bitwise_unchanged() {
+        let font = font_regular();
+        let expr = MathExpr::parse("x^2+\\frac{1}{2}").expect("旧公式必须可解析");
+        let legacy = layout_math(&font, &expr, &MathParams::default());
+        let v32 = layout_math_with_features(&font, &expr, &MathParams::v32());
+        assert_eq!(legacy, v32, "旧公式布局结构必须逐字段一致");
+        assert_eq!(
+            format!("{legacy:?}").as_bytes(),
+            format!("{v32:?}").as_bytes(),
+            "旧公式布局调试字节流必须一致"
+        );
+        let mut fa = Fbuf16F::new(240, 120);
+        let mut fb = Fbuf16F::new(240, 120);
+        draw_math_layout(&mut fa, &font, &legacy, 12.0, 80.0, [1.0; 4]);
+        draw_math_layout(&mut fb, &font, &v32, 12.0, 80.0, [1.0; 4]);
+        assert_eq!(
+            fa.to_framebuffer().pixels,
+            fb.to_framebuffer().pixels,
+            "旧公式两条路径的像素必须逐字节一致"
+        );
+    }
+
+    /// 复杂 LaTeX 公式必须能解析成带字形与规则线的布局（分数 / 根号可见）。
+    #[test]
+    fn complex_formula_layout_has_glyphs_and_rules() {
+        let font = font_regular();
+        let align_src = r"\begin{align}Z(s)&=\sum_{n=1}^{\infty}\frac{1}{n^{2}}\\s&=2.000\end{align}";
+        let align = MathExpr::parse(align_src).expect("align 复杂公式必须可解析");
+        let layout = layout_math_with_features(&font, &align, &MathParams::v32());
+        assert!(layout.glyphs.len() >= 16, "复杂公式须产生足够字形");
+        assert!(!layout.rules.is_empty(), "分式横线须进入 MathLayout.rules");
+        let matrix_src = r"\begin{matrix}\sqrt{2}&\left(\int_{0}^{\infty}x^{2}dx\right)\\\arg s&2^{2}\end{matrix}";
+        let matrix = MathExpr::parse(matrix_src).expect("matrix 复杂公式必须可解析");
+        let m_layout = layout_math_with_features(&font, &matrix, &MathParams::v32());
+        assert!(m_layout.glyphs.len() >= 16, "矩阵公式须产生足够字形");
+    }
+
+    /// 区域差异计数：矩形内逐像素比较 RGB（阈值 8/255）。
+    fn diff_count(a: &[u8], b: &[u8], rect: (u32, u32, u32, u32), w: u32) -> usize {
+        let (x0, y0, rw, rh) = rect;
+        let mut n: usize = 0;
+        for y in y0..y0 + rh {
+            for x in x0..x0 + rw {
+                let i: usize = (y as usize * w as usize + x as usize) * 4;
+                let changed = (0..3).any(|k| (a[i + k] as i32 - b[i + k] as i32).abs() > 8);
+                if changed {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// 统计数表横线：一行中至少有半宽像素变化即视为一条规则线。
+    fn rule_rows(frame: &[u8], bg: &[u8], rect: (u32, u32, u32, u32), w: u32) -> usize {
+        let (x0, y0, rw, rh) = rect;
+        let mut rows: usize = 0;
+        for y in y0..y0 + rh {
+            let mut hit: usize = 0;
+            for x in x0..x0 + rw {
+                let i: usize = (y as usize * w as usize + x as usize) * 4;
+                if (0..3).any(|k| (frame[i + k] as i32 - bg[i + k] as i32).abs() > 8) {
+                    hit += 1;
+                }
+            }
+            if hit >= (rw as usize + 1) / 2 {
+                rows += 1;
+            }
+        }
+        rows
+    }
+
+    /// 最终渲染帧像素级证明：四类组件 + 公式区域真实出现，且改 s 同帧变化。
+    #[test]
+    fn component_regions_visible_and_change_with_s() {
+        let mk = |s: f64| {
+            let consumers = vec![
+                ParamConsumer::ComplexPlaneDot {
+                    id: PARAM_S_COMPLEX,
+                    viewport: (10.0, 10.0, 220.0, 150.0, -2.0, 2.0, -2.0, 16.0),
+                },
+                ParamConsumer::Axes {
+                    id: PARAM_S,
+                    rect: (10.0, 175.0, 220.0, 90.0),
+                },
+                ParamConsumer::Table {
+                    id: PARAM_S,
+                    origin: (250.0, 20.0),
+                    col_w: vec![90.0, 70.0, 70.0],
+                    row_h: 30.0,
+                },
+                ParamConsumer::Surface3DDeform {
+                    id: PARAM_S,
+                    which: DeformKind::Amplitude,
+                    rect: (250.0, 150.0, 180.0, 120.0),
+                },
+                ParamConsumer::FormulaBadge {
+                    source: FormulaSource::FromParam(PARAM_FORMULA_MATRIX),
+                    x: 10.0,
+                    y: 340.0,
+                    size: 22.0,
+                    color: [0.86, 0.94, 1.0, 1.0],
+                },
+                ParamConsumer::FormulaBadge {
+                    source: FormulaSource::Literal(
+                        r"\begin{align}Z(s)&=\sum_{n=1}^{\infty}\frac{1}{n^{2}}\\s&=2.000\end{align}".into(),
+                    ),
+                    x: 330.0,
+                    y: 340.0,
+                    size: 20.0,
+                    color: [0.78, 0.90, 1.0, 1.0],
+                },
+            ];
+            ClipSpec {
+                width: 640,
+                height: 360,
+                fps: 1,
+                duration: 1.0,
+                background: Background::DarkGlow,
+                jpeg_quality: 88,
+                tracks: vec![Track::Param(param_track(consumers, s))],
+            }
+        };
+        let bg_spec = ClipSpec { tracks: vec![], ..mk(1.0) };
+        let bg = render_rgba_frames(&bg_spec);
+        let a = render_rgba_frames(&mk(1.0));
+        let b = render_rgba_frames(&mk(2.0));
+        let regions = [
+            ("复平面", (10, 10, 220, 150)),
+            ("坐标轴", (10, 175, 220, 90)),
+            ("数表", (250, 20, 230, 95)),
+            ("曲面", (250, 150, 180, 120)),
+            ("公式", (0, 280, 640, 80)),
+        ];
+        for (name, rect) in regions {
+            let visible = diff_count(&a[0], &bg[0], rect, 640);
+            let changed = diff_count(&a[0], &b[0], rect, 640);
+            assert!(visible > 40, "{name} 区域须有组件像素（实测 {visible}）");
+            assert!(changed > 0, "改 s 后 {name} 区域同帧像素须变化（实测 {changed}）");
+        }
+        let rows = rule_rows(&a[0], &bg[0], (250, 20, 230, 95), 640);
+        assert!(rows >= 3, "数表须至少出现三条横线（实测 {rows}）");
+    }
+
+    /// 完整 V3.2 参数轨两次出片逐字节一致（确定性黄金断言）。
+    #[test]
+    fn full_param_track_two_renders_byte_identical() {
+        let spec = clip_with(all_consumers(), 3.0);
+        let a = render_short(&spec);
+        let b = render_short(&spec);
+        assert_eq!(&a[4..8], b"ftyp");
+        assert_eq!(a, b, "同一 V3.2 参数轨两次出片必须逐字节一致");
     }
 }

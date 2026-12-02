@@ -1,0 +1,39 @@
+sequenceDiagram
+    autonumber
+    actor A as 作者（写一行 Track::Param）
+    participant RL as author::render.rs 帧循环
+    participant EV as mathviz::eval
+    participant ZT as mathviz::zeta
+    participant CP as ComplexPlane 组件
+    participant HU as NumberHud（author render）
+    participant FB as FormulaBadge（text 现解析现排版）
+    participant S3 as Surface3D 组件
+
+    A->>RL: ClipSpec{ Track::Param(ParamTrack{s 时间轴, 4 消费者}) }
+    loop 每帧 fi（0..4500）
+        RL->>RL: t = fi / fps
+        RL->>EV: eval_all(source, exprs, t, fi) —— 本帧唯一一次
+        EV->>EV: 拓扑序求值 params（s = Timeline.sample(t)）
+        EV->>ZT: zeta(s)  // 纯函数，det_* 折叠
+        ZT-->>EV: Complex64 ζ(s)
+        EV->>EV: |ζ| = ζ.abs()；formula串；曲线采样
+        EV-->>RL: EvalContext{time, frame, values:{s,ζ,|ζ|,formula,curve}}（不可变）
+        par 四消费者只读同一个 &EvalContext
+            RL->>CP: render(&fbuf, &ctx)
+            CP->>CP: dot = ctx[s]；按 Re/Im 投影到 Viewport
+            CP-->>RL: 复平面动点已绘
+        and
+            RL->>HU: render 数字 HUD(&ctx)
+            HU->>HU: 取 |ζ| 定点格式（等宽、decimals）
+            HU-->>RL: 0.78 → 100.6 已绘
+        and
+            RL->>FB: 取 ctx[formula] → math_parse::parse → layout_math_with_features
+            FB-->>RL: 公式字形序列已绘（正体算子名）
+        and
+            RL->>S3: render(&fbuf, &ctx, &mut zbuf)
+            S3->>S3: f(u,v,ctx[s]) → 线框 → 深度排序 → 半透明混合
+            S3-->>RL: 曲面随 s 变形已绘
+        end
+        RL->>RL: 合成帧 fi → Fbuf16F
+    end
+    RL-->>A: 4500 帧 → AVI/MJPEG（同 spec 两次 sha256 一致）

@@ -621,6 +621,8 @@ pub enum Track {
     Counter(CounterText),
     /// 帧序列叠加层（按场景时间从源帧序列取帧）。
     Sequence(SequenceTrack),
+    /// 参数联动轨（V3.2 · P0-d）：每帧先求值一次 `EvalContext`，四消费者同源。
+    Param(prism_mathviz::param::ParamTrack),
 }
 
 /// 短片声明式规格——作者对外唯一需要构造的结构。

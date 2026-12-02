@@ -42,6 +42,7 @@ pub mod gsub;
 pub mod layout;
 pub mod layout_grid;
 pub mod math_ast;
+pub mod math_parse;
 pub mod math_layout;
 pub mod math_symbols;
 pub mod multiscript_font;

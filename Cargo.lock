@@ -86,6 +86,7 @@ dependencies = [
  "prism-gpu",
  "prism-io",
  "prism-math",
+ "prism-mathviz",
  "prism-mux",
  "prism-noise",
  "prism-postfx",
@@ -174,6 +175,19 @@ dependencies = [
 [[package]]
 name = "prism-math"
 version = "0.1.0"
+
+[[package]]
+name = "prism-mathviz"
+version = "0.1.0"
+dependencies = [
+ "prism-anim",
+ "prism-core",
+ "prism-io",
+ "prism-math",
+ "prism-raster",
+ "prism-text",
+ "prism-vector",
+]
 
 [[package]]
 name = "prism-media"

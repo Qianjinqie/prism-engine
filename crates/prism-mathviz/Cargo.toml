@@ -1,0 +1,16 @@
+[package]
+name = "prism-mathviz"
+version = "0.1.0"
+edition = "2021"
+
+# 数学表达层（V3.2）：数学组件 + 纯函数求值 + 参数联动。
+# LaTeX 子集解析入口在 prism-text（复用 MathExpr），本 crate 承载组件与求值。
+# 铁律：全部 path 依赖，零 crates.io，零 build.rs，零原生链接（G1）。
+[dependencies]
+prism-core = { path = "../prism-core" }
+prism-io = { path = "../prism-io" }
+prism-math = { path = "../prism-math" }
+prism-raster = { path = "../prism-raster" }
+prism-text = { path = "../prism-text" }
+prism-vector = { path = "../prism-vector" }
+prism-anim = { path = "../prism-anim" }

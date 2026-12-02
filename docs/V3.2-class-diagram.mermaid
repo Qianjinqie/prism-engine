@@ -1,0 +1,210 @@
+classDiagram
+    %% ===== prism-text（底层，P0-a/P0-b）=====
+    class MathExpr {
+        <<enum in prism-text/math_ast.rs>>
+        Row Vec~MathExpr~
+        Ident String
+        Num String
+        Sym char
+        Text char
+        Sup MathExpr MathExpr
+        Sub MathExpr MathExpr
+        SubSup MathExpr MathExpr MathExpr
+        Frac MathExpr MathExpr
+        Sqrt index body
+        BigOp op sub sup
+        Matrix MatrixExpr
+        +parse(src) Result~MathExpr, MathError~
+    }
+    class Delimited {
+        +left char
+        +inner MathExpr
+        +right char
+    }
+    class Align {
+        +rows Vec~AlignRow~
+    }
+    class AlignRow {
+        +cells Vec~MathExpr~
+        +anchor_col usize
+    }
+    MathExpr "新变体" --> Delimited
+    MathExpr "新变体" --> Align
+    Align "1..*" --> AlignRow
+
+    class NotationParser {
+        -chars Vec~char~
+        -pos usize
+        -line usize
+        -column usize
+        -depth usize
+        -delim_stack Vec~char~
+        +new(src) NotationParser
+        +parse_seq() Result~MathExpr,ParseError~
+        +parse_command() Result~MathExpr,ParseError~
+        +parse_delimited() Result~MathExpr,ParseError~
+        +parse_environment() Result~MathExpr,ParseError~
+    }
+    class ParseError {
+        +line usize
+        +column usize
+        +offset usize
+        +kind ParseErrorKind
+        +to_legacy() MathError
+    }
+    NotationParser ..> MathExpr : 产出
+    NotationParser ..> ParseError : 错误
+
+    class MathParams {
+        +font_size f32
+        +thin_space f32
+        +med_space f32
+        +thick_space f32
+        +italic_correction f32
+        +features LayoutFeatures
+        +default() MathParams
+        +v32() MathParams
+    }
+    class LayoutFeatures {
+        +ALIGN_COLUMNS
+        +AUTO_DELIMITERS
+        +UPRIGHT_OPERATORS
+        +STRETCHY_RADICALS
+        +MATH_SPACING
+        +is_empty() bool
+        +all() LayoutFeatures
+    }
+    MathParams *-- LayoutFeatures
+    class MathGlyph {
+        +ch char
+        +x f32
+        +y f32
+        +size f32
+        +role GlyphRole
+    }
+    class MathLayout {
+        +glyphs Vec~MathGlyph~
+        +rules Vec~MathRule~
+        +width f32
+        +ascent f32
+        +descent f32
+        +columns Vec~f32~
+    }
+    class LayoutFn {
+        <<fn math_layout.rs>>
+        +layout_math(font,expr,params) MathLayout
+        +layout_math_with_features(...) MathLayout
+    }
+    LayoutFn ..> MathParams
+    LayoutFn ..> MathExpr
+    LayoutFn ..> MathLayout
+    MathLayout "1..*" *-- MathGlyph
+
+    %% ===== prism-mathviz（新 crate：求值 + 组件 + 联动）=====
+    class Complex64 {
+        +re f64
+        +im f64
+        +add() Complex64
+        +mul() Complex64
+        +abs() f64
+        +arg() f64
+        +ln() Complex64
+        +neg_pow_real(p) Complex64
+    }
+    class Zeta {
+        <<module zeta.rs>>
+        +ZETA_EULER_TERMS usize
+        +ZETA_ETA_TERMS usize
+        +ZETA_TOL_ABS f64
+        +zeta(s) Complex64
+        +zeta_euler(s) Complex64
+        +zeta_eta(s) Complex64
+    }
+    Zeta ..> Complex64 : 求值
+    Zeta ..> DetMath : 调用 det_*
+
+    class DetMath {
+        <<prism-math/det_*.rs 已存在>>
+        +det_ln(x) f64
+        +det_exp(x) f64
+        +det_sin(x) f64
+        +det_cos(x) f64
+        +det_sqrt(x) f64
+    }
+    class ParamValue {
+        <<enum>>
+        Scalar f64
+        Complex Complex64
+        Formula String
+        Curve Vec
+    }
+    class EvalContext {
+        +time f64
+        +frame u64
+        +values BTreeMap~ParamId,ParamValue~
+        +get(id) ParamValue
+    }
+    class ParamExpr {
+        -id ParamId
+        -f Fn
+        +eval(ctx) ParamValue
+    }
+    class ParamSource {
+        <<enum>>
+        Const ParamValue
+        Timeline Track
+    }
+    class ParamSpec {
+        +id ParamId
+        +name String
+        +source ParamSource
+        +deps Vec~ParamId~
+    }
+    eval_all ..> EvalContext : 构造
+    eval_all ..> ParamExpr : 求值一次
+    EvalContext "1..*" *-- ParamValue
+    ParamExpr ..> EvalContext : 只读&
+    ParamSpec *-- ParamSource
+
+    class MathComponent {
+        <<trait>>
+        +render(fbuf, ctx, z)
+    }
+    class ComplexPlane
+    class Axes
+    class Table
+    class Surface3D
+    class Viewport
+    class View3D
+    class ZBuffer {
+        -depth Vec~i32~
+        -face_id Vec~u32~
+        +sort_key(depth,id,sub) tuple
+    }
+    MathComponent <|.. ComplexPlane
+    MathComponent <|.. Axes
+    MathComponent <|.. Table
+    MathComponent <|.. Surface3D
+    ComplexPlane *-- Viewport
+    Surface3D *-- View3D
+    Surface3D ..> ZBuffer : 深度排序
+    MathComponent ..> EvalContext : 只读&（同源）
+
+    %% ===== prism-author（顶层接线）=====
+    class ParamTrack {
+        +at f32
+        +params Vec~ParamSpec~
+        +exprs Vec~ParamExpr~
+        +consumers Vec~ParamConsumer~
+    }
+    class Track {
+        <<author::spec::Track 新增变体>>
+        Param ParamTrack
+    }
+    class RenderLoop {
+        <<author::render.rs>>
+        +render_rgba_frames(spec) Frames
+    }
+    Track *-- ParamTrack
+    RenderLoop ..> Track : 每帧一次 eval_all
+    RenderLoop ..> MathComponent : 四消费者同源

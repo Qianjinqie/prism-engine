@@ -25,6 +25,8 @@ prism-core = { path = "../prism-core" }
 # 落 prism-dsl 侧（fn 指针注册面与 codegen 同 crate），本 crate 只做
 # 类型化建造者薄封装。
 prism-dsl = { path = "../prism-dsl" }
+# V3.2 P0-d：Track::Param 的求值上下文与数学组件（顶层依赖 mathviz，无环）。
+prism-mathviz = { path = "../prism-mathviz" }
 
 # example（calculus_film）的 BGM 实时合成复用 prism-audio（振荡器 + ADSR +
 # 鼓机 + 混音）。仅 dev 依赖：不影响本 crate 的公开 API 与库构建。

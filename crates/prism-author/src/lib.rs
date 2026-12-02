@@ -56,9 +56,9 @@ pub use combinators::{
 pub use easing::EasingKind;
 pub use prism_text::presets::CaptionStyle;
 pub use render::{
-    render_short, render_short_avi, render_short_avi_faded, render_short_concat,
-    render_short_concat_avi, render_short_concat_faded_frames, render_short_concat_faded_frames_each,
-    render_short_faded,
+    render_rgba_frames_each, render_short, render_short_avi, render_short_avi_faded,
+    render_short_concat, render_short_concat_avi, render_short_concat_faded_frames,
+    render_short_concat_faded_frames_each, render_short_faded,
 };
 pub use spec::{
     AccentLine, Background, Caption, ClipSpec, CounterText, DynPathTrack, FontKind, GeomFn,

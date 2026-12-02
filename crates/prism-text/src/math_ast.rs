@@ -152,13 +152,13 @@ pub static SYMBOL_NAMES: &[(&str, char)] = &[
 ];
 
 /// 函数名（排版为直立字母序列，不逐字符当变量处理）。
-const FUNCTION_NAMES: &[&str] = &[
-    "arcsin", "arccos", "arctan", "arccot", "lim", "sin", "cos", "tan", "cot", "sec", "csc", "ln",
+pub(crate) const FUNCTION_NAMES: &[&str] = &[
+    "arg", "arcsin", "arccos", "arctan", "arccot", "lim", "sin", "cos", "tan", "cot", "sec", "csc", "ln",
     "log", "exp", "max", "min", "det", "sup", "inf",
 ];
 
 /// 函数名判定（记法中 `\sin x` → `sin x`）。
-fn is_function_name(name: &str) -> bool {
+pub(crate) fn is_function_name(name: &str) -> bool {
     FUNCTION_NAMES.contains(&name)
 }
 
@@ -183,6 +183,15 @@ pub struct MatrixExpr {
     pub cols: usize,
     /// 单元（长度恒为 `rows * cols`；空单元为 [`MathExpr::Row`] 空向量）。
     pub cells: Vec<MathExpr>,
+}
+
+/// 多行对齐环境的一行（V3.2 · P0-a 新结构）：`&` 分列，`anchor_col` 为等号锚点列。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignRow {
+    /// 该行的单元（按 `&` 分隔）。
+    pub cells: Vec<MathExpr>,
+    /// 等号所在列号（0 起；无等号 → 0 表示不参与对齐）。
+    pub anchor_col: usize,
 }
 
 impl MatrixExpr {
@@ -245,6 +254,20 @@ pub enum MathExpr {
     },
     /// 矩阵。
     Matrix(MatrixExpr),
+    /// 自适应定界符（V3.2 · P0-a 新节点）：`\left( … \right)`。
+    Delimited {
+        /// 左定界符字符（`.` 表示空定界符）。
+        left: char,
+        /// 定界内容。
+        inner: Box<MathExpr>,
+        /// 右定界符字符。
+        right: char,
+    },
+    /// 多行对齐环境（V3.2 · P0-a 新节点）：`\begin{align}…\end{align}`。
+    Align {
+        /// 行序列（每行含等号锚点列）。
+        rows: Vec<AlignRow>,
+    },
 }
 
 impl MathExpr {
@@ -362,17 +385,7 @@ impl MathExpr {
     /// # Errors
     /// 未知命令、缺参数、非矩形矩阵、嵌套超限等 → [`MathError`]（带字符位置）。
     pub fn parse(src: &str) -> Result<MathExpr, MathError> {
-        let mut p: NotationParser =
-            NotationParser { chars: src.chars().collect(), pos: 0, depth: 0 };
-        let expr: MathExpr = p.parse_seq()?;
-        p.skip_spaces();
-        if let Some(c) = p.peek() {
-            return Err(MathError::new(
-                p.pos,
-                format!("多余的字符 '{c}'（无法归入任何公式结构）"),
-            ));
-        }
-        Ok(expr)
+        crate::math_parse::parse(src).map_err(|e| e.to_legacy())
     }
 }
 
@@ -404,305 +417,8 @@ impl fmt::Display for MathError {
 
 impl std::error::Error for MathError {}
 
-// ---------------------------------------------------------------------------
-// 手写记法解析器
-// ---------------------------------------------------------------------------
-
-/// 递归下降记法解析器（字符流 + 深度计数）。
-struct NotationParser {
-    chars: Vec<char>,
-    pos: usize,
-    depth: usize,
-}
-
-impl NotationParser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, k: usize) -> Option<char> {
-        self.chars.get(self.pos + k).copied()
-    }
-
-    fn skip_spaces(&mut self) {
-        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
-            self.pos += 1;
-        }
-    }
-
-    /// 序列终止判定：串尾 / `}` / `]` / `&` / 行分隔 `\\`。
-    fn at_seq_end(&self) -> bool {
-        match self.peek() {
-            None | Some('}') | Some(']') | Some('&') => true,
-            Some('\\') => self.peek_at(1) == Some('\\'),
-            _ => false,
-        }
-    }
-
-    /// 解析序列（并置原子直到终止符；单原子不加 `Row` 包装）。
-    fn parse_seq(&mut self) -> Result<MathExpr, MathError> {
-        let mut items: Vec<MathExpr> = Vec::new();
-        loop {
-            self.skip_spaces();
-            if self.at_seq_end() {
-                break;
-            }
-            items.push(self.parse_atom()?);
-        }
-        Ok(if items.len() == 1 {
-            items.pop().unwrap_or(MathExpr::Row(Vec::new()))
-        } else {
-            MathExpr::Row(items)
-        })
-    }
-
-    /// 原子 = 基座 + 可选上下标；大型算子的上下标折叠为**限位**。
-    fn parse_atom(&mut self) -> Result<MathExpr, MathError> {
-        if self.depth >= MAX_PARSE_DEPTH {
-            return Err(MathError::new(
-                self.pos,
-                format!("公式嵌套超过 {MAX_PARSE_DEPTH} 层（防御性上限）"),
-            ));
-        }
-        self.depth += 1;
-        let base: MathExpr = self.parse_base()?;
-        let mut sub: Option<MathExpr> = None;
-        let mut sup: Option<MathExpr> = None;
-        loop {
-            self.skip_spaces();
-            match self.peek() {
-                Some('_') if sub.is_none() => {
-                    self.pos += 1;
-                    sub = Some(self.parse_script_arg()?);
-                }
-                Some('^') if sup.is_none() => {
-                    self.pos += 1;
-                    sup = Some(self.parse_script_arg()?);
-                }
-                _ => break,
-            }
-        }
-        self.depth -= 1;
-        Ok(match (base, sub, sup) {
-            // 大型算子的上下标 = 限位（纵向堆叠语义，与普通上下标区分）。
-            (MathExpr::BigOp { op, .. }, s, p) => MathExpr::BigOp {
-                op,
-                sub: s.map(Box::new),
-                sup: p.map(Box::new),
-            },
-            (b, None, None) => b,
-            (b, Some(s), None) => MathExpr::Sub(Box::new(b), Box::new(s)),
-            (b, None, Some(p)) => MathExpr::Sup(Box::new(b), Box::new(p)),
-            (b, Some(s), Some(p)) => MathExpr::SubSup(Box::new(b), Box::new(s), Box::new(p)),
-        })
-    }
-
-    /// 基座原子（不含上下标）。
-    fn parse_base(&mut self) -> Result<MathExpr, MathError> {
-        self.skip_spaces();
-        match self.peek() {
-            None => Err(MathError::new(self.pos, "缺少表达式".to_string())),
-            Some('{') => {
-                self.pos += 1;
-                let e: MathExpr = self.parse_seq()?;
-                self.expect_char('}')?;
-                Ok(e)
-            }
-            Some('\\') => self.parse_command(),
-            Some(c) if c.is_ascii_digit() || (c == '.' && matches!(self.peek_at(1), Some(d) if d.is_ascii_digit())) => {
-                let mut s: String = String::new();
-                while let Some(d) = self.peek() {
-                    if d.is_ascii_digit() || (d == '.' && !s.contains('.')) {
-                        s.push(d);
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Ok(MathExpr::Num(s))
-            }
-            Some(c) if c.is_ascii_alphabetic() => {
-                let mut s: String = String::new();
-                while let Some(d) = self.peek() {
-                    if d.is_ascii_alphabetic() {
-                        s.push(d);
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Ok(MathExpr::Ident(s))
-            }
-            Some(c) => {
-                self.pos += 1;
-                Ok(MathExpr::from_char(c))
-            }
-        }
-    }
-
-    /// 上下标参数：`{...}` 分组或单个基座原子。
-    fn parse_script_arg(&mut self) -> Result<MathExpr, MathError> {
-        self.skip_spaces();
-        match self.peek() {
-            None => Err(MathError::new(self.pos, "上下标缺少参数".to_string())),
-            Some('{') => {
-                self.pos += 1;
-                let e: MathExpr = self.parse_seq()?;
-                self.expect_char('}')?;
-                Ok(e)
-            }
-            _ => self.parse_base(),
-        }
-    }
-
-    /// 必选参数（`\frac` / `\sqrt` 的被开方体）：`{...}` 分组或单原子。
-    fn parse_arg(&mut self, what: &str) -> Result<MathExpr, MathError> {
-        self.skip_spaces();
-        if self.peek().is_none() {
-            return Err(MathError::new(self.pos, format!("{what} 缺失")));
-        }
-        self.parse_script_arg()
-    }
-
-    fn expect_char(&mut self, want: char) -> Result<(), MathError> {
-        self.skip_spaces();
-        match self.peek() {
-            Some(c) if c == want => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(c) => Err(MathError::new(self.pos, format!("期望 '{want}'，却遇到 '{c}'"))),
-            None => Err(MathError::new(self.pos, format!("缺少 '{want}'（到记法末尾仍未闭合）"))),
-        }
-    }
-
-    /// 反斜杠命令：结构命令（frac / sqrt / matrix / 大型算子）或符号 / 函数名。
-    fn parse_command(&mut self) -> Result<MathExpr, MathError> {
-        let start: usize = self.pos;
-        self.pos += 1; // 跳过 '\'
-        if self.peek() == Some('\\') {
-            return Err(MathError::new(
-                start,
-                "行分隔符 '\\\\' 只能出现在 \\matrix 块内".to_string(),
-            ));
-        }
-        let mut name: String = String::new();
-        while let Some(c) = self.peek() {
-            if c.is_ascii_alphabetic() {
-                name.push(c);
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if name.is_empty() {
-            return Err(MathError::new(start, "孤立的反斜杠（'\\' 后缺命令名）".to_string()));
-        }
-        match name.as_str() {
-            "frac" => {
-                let num: MathExpr = self.parse_arg("\\frac 的分子")?;
-                let den: MathExpr = self.parse_arg("\\frac 的分母")?;
-                Ok(MathExpr::frac(num, den))
-            }
-            "sqrt" => {
-                self.skip_spaces();
-                let index: Option<Box<MathExpr>> = if self.peek() == Some('[') {
-                    self.pos += 1;
-                    let e: MathExpr = self.parse_seq()?;
-                    self.expect_char(']')?;
-                    Some(Box::new(e))
-                } else {
-                    None
-                };
-                let body: MathExpr = self.parse_arg("\\sqrt 的被开方体")?;
-                Ok(MathExpr::Sqrt { index, body: Box::new(body) })
-            }
-            "matrix" => self.parse_matrix(start),
-            _ => {
-                if let Some(op) = BigOpKind::from_name(&name) {
-                    Ok(MathExpr::BigOp { op, sub: None, sup: None })
-                } else if let Some(e) = MathExpr::symbol(&name) {
-                    Ok(e)
-                } else if is_function_name(&name) {
-                    Ok(MathExpr::Ident(name))
-                } else if let Some(c) = symbol_char_strict(&name) {
-                    // 兜底：命令名恰好是单字符符号（见表外扩展）。
-                    Ok(MathExpr::Sym(c))
-                } else {
-                    Err(MathError::new(
-                        start,
-                        format!("未知命令 '\\{name}'（支持结构命令 frac / sqrt / matrix / sum / prod / int 与符号名表）"),
-                    ))
-                }
-            }
-        }
-    }
-
-    /// `\matrix{ a & b \\ c & d }`：单元 `&` 分隔、行 `\\` 分隔。
-    fn parse_matrix(&mut self, start: usize) -> Result<MathExpr, MathError> {
-        self.skip_spaces();
-        if self.peek() != Some('{') {
-            return Err(MathError::new(
-                self.pos,
-                "\\matrix 后须跟 '{'（如 \\matrix{a & b \\\\ c & d}）".to_string(),
-            ));
-        }
-        self.pos += 1;
-        let mut rows: Vec<Vec<MathExpr>> = vec![Vec::new()];
-        loop {
-            let cell: MathExpr = self.parse_seq()?;
-            if let Some(last) = rows.last_mut() {
-                last.push(cell);
-            }
-            self.skip_spaces();
-            match self.peek() {
-                Some('&') => {
-                    self.pos += 1;
-                }
-                Some('}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some('\\') if self.peek_at(1) == Some('\\') => {
-                    self.pos += 2;
-                    rows.push(Vec::new());
-                }
-                None => {
-                    return Err(MathError::new(
-                        start,
-                        "\\matrix 缺少右花括号 '}'（到记法末尾仍未闭合）".to_string(),
-                    ));
-                }
-                Some(c) => {
-                    return Err(MathError::new(
-                        self.pos,
-                        format!("\\matrix 内意外的字符 '{c}'（单元用 & 分隔，行用 \\\\ 分隔）"),
-                    ));
-                }
-            }
-        }
-        // 矩形校验（位置用 matrix 命令起点，指向整块）。
-        let cols: usize = rows[0].len();
-        if cols == 0 {
-            return Err(MathError::new(start, "\\matrix 每行至少需要一个单元".to_string()));
-        }
-        if let Some(bad) = rows.iter().position(|r| r.len() != cols) {
-            return Err(MathError::new(
-                start,
-                format!(
-                    "\\matrix 不是矩形：第 {} 行有 {} 个单元，首行有 {} 个",
-                    bad + 1,
-                    rows[bad].len(),
-                    cols
-                ),
-            ));
-        }
-        MathExpr::matrix_rows(rows)
-    }
-}
-
 /// 表外单字符命令兜底（当前无表外项，恒 `None`——保留扩展位）。
-fn symbol_char_strict(_name: &str) -> Option<char> {
+pub(crate) fn symbol_char_strict(_name: &str) -> Option<char> {
     None
 }
 
