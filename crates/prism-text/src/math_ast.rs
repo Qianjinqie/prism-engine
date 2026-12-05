@@ -149,12 +149,58 @@ pub static SYMBOL_NAMES: &[(&str, char)] = &[
     ("propto", '∝'),
     ("minus", '−'),
     ("degree", '°'),
+    // ---- 希腊字母（V3.3 · T01 追加）----
+    //
+    // 只收录**符号表必有合成字形**的字母（[`crate::math_symbols`] 的 SYMBOLS），
+    // 否则 `\nu` / `\xi` 这类会落到 .notdef 豆腐块 —— 宁可报「未知命令」，也不
+    // 静默画出方框（D-17 诚实边界）。ζ / η 是 V3.3 成片主体公式所需。
+    ("alpha", 'α'),
+    ("beta", 'β'),
+    ("gamma", 'γ'),
+    ("delta", 'δ'),
+    ("epsilon", 'ε'),
+    ("zeta", 'ζ'),
+    ("eta", 'η'),
+    ("theta", 'θ'),
+    ("lambda", 'λ'),
+    ("mu", 'μ'),
+    ("pi", 'π'),
+    ("sigma", 'σ'),
+    ("phi", 'φ'),
+    ("psi", 'ψ'),
+    ("omega", 'ω'),
+    ("Gamma", 'Γ'),
+    ("Delta", 'Δ'),
+    ("Theta", 'Θ'),
+    ("Lambda", 'Λ'),
+    ("Xi", 'Ξ'),
+    ("Pi", 'Π'),
+    ("Sigma", 'Σ'),
+    ("Phi", 'Φ'),
+    ("Psi", 'Ψ'),
+    ("Omega", 'Ω'),
+    ("partial", '∂'),
+    // ---- V3.4 · G6：数论 / 复分析符号 ----
+    ("nu", 'ν'),
+    ("xi", 'ξ'),
+    ("rho", 'ρ'),
+    ("tau", 'τ'),
+    ("chi", 'χ'),
+    ("mathbbC", 'ℂ'),
+    ("mathbbR", 'ℝ'),
+    ("Re", 'ℜ'),
+    ("Im", 'ℑ'),
+    ("nabla", '∇'),
+    ("cdots", '⋯'),
+    ("prime", '′'),
+    ("langle", '⟨'),
+    ("rangle", '⟩'),
 ];
 
 /// 函数名（排版为直立字母序列，不逐字符当变量处理）。
 pub(crate) const FUNCTION_NAMES: &[&str] = &[
     "arg", "arcsin", "arccos", "arctan", "arccot", "lim", "sin", "cos", "tan", "cot", "sec", "csc", "ln",
-    "log", "exp", "max", "min", "det", "sup", "inf",
+    "log", "exp", "max", "min", "det", "sup", "inf", "Re", "Im",
 ];
 
 /// 函数名判定（记法中 `\sin x` → `sin x`）。
@@ -548,11 +594,22 @@ mod tests {
         );
     }
 
-    /// 符号名表的每个字符都必须有合成字形兜底（永不出豆腐块）。
+    /// 符号名表的每个字符都必须能被**字体系统**渲染（永不出豆腐块）。
+    ///
+    /// V3.3 三层优先级：手绘符号表（最后兜底）或内置 OFL 兜底字体 cmap 任一命中
+    /// 即可。ζ/η 等本轮改由内置 PrismMathFallback 提供（手绘表已按用户裁定回滚），
+    /// 故断言口径从「仅查符号表」升级为「符号表 ∪ 内置字体 cmap」——判据不弱化。
     #[test]
     fn symbol_names_all_renderable() {
+        let fallback_font = crate::ttf::Font::parse(crate::FONT_MATH_FALLBACK)
+            .expect("内置兜底字体须可解析");
         for &(name, ch) in SYMBOL_NAMES {
-            assert!(fallback_gid(ch).is_some(), "符号名 '{name}' 的字符 '{ch}' 不在符号表");
+            let synthesized = fallback_gid(ch).is_some();
+            let in_font = fallback_font.glyph_index(ch).is_some_and(|g| g != 0);
+            assert!(
+                synthesized || in_font,
+                "符号名 '{name}' 的字符 '{ch}' 既不在手绘符号表，也不在内置兜底字体 cmap"
+            );
         }
     }
 
@@ -596,5 +653,23 @@ mod tests {
         }
         assert!(MathExpr::matrix_cells(2, 2, vec![MathExpr::num("1")]).is_err());
         assert!(MathExpr::matrix_rows(vec![vec![], vec![]]).is_err());
+    }
+
+    /// G6：新增符号名解析出的字符必须全部在程序化回退表内，且 `\rho`
+    /// 经解析 → AST → 字形链路不出 tofu。
+    #[test]
+    fn v34_g6_symbol_names_resolve_to_backed_codepoints() {
+        for name in [
+            "nu", "xi", "rho", "tau", "chi",
+            "mathbbC", "mathbbR", "Re", "Im", "nabla", "cdots", "prime", "langle", "rangle",
+        ] {
+            let ch = symbol_char_by_name(name).unwrap_or_else(|| panic!("{name} 未登记"));
+            assert!(
+                crate::math_symbols::fallback_gid(ch).is_some(),
+                "{name} → {ch} 必须有合成字形（禁止 tofu）"
+            );
+        }
+        let expr = MathExpr::parse("\\rho").expect("\\rho 必须可解析");
+        assert_eq!(expr, MathExpr::Sym('ρ'));
     }
 }

@@ -12,11 +12,15 @@ pub mod axes;
 pub mod complex_plane;
 pub mod surface3d;
 pub mod table;
+pub mod text;
+pub mod ticks;
 
 pub use axes::{Axes, AxisScale};
 pub use complex_plane::ComplexPlane;
 pub use surface3d::{GridSpec, MicroElement, RenderDim, Surface3D, SurfaceFn, View3D};
 pub use table::{NumAlign, Table, TableCell};
+pub use text::{draw_text, text_width, GlyphMemo, HAlign, TextSpec};
+pub use ticks::{nice_step, nice_ticks, tick_label};
 
 // ---- 视觉规范颜色（PRD §6；集中定义，不散落）----
 

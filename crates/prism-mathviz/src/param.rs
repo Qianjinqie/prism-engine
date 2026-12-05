@@ -135,6 +135,111 @@ pub enum ParamConsumer {
         /// 行高（px）。
         row_h: f32,
     },
+    /// 公式符号脉冲高亮（V3.3 · T04 · §6.3）：定位公式里某字符第 `nth` 次出现，
+    /// 按 1 Hz 脉冲增亮（仅在目标字形墨迹盒内，外扩 2px）。
+    ///
+    /// 同源：`nth` 由作者静态指定（参数→符号是作者知识，不引入运行时推断），
+    /// `hz`/`amp` 由 `EvalContext.time` 驱动（每帧只读同一快照）。
+    FormulaSpot {
+        /// 公式来源（现解析现排版）。
+        source: FormulaSource,
+        /// 屏幕 x / 基线 y。
+        x: f32,
+        /// 基线 y。
+        y: f32,
+        /// 字号。
+        size: f32,
+        /// 基础颜色 RGBA。
+        color: [f32; 4],
+        /// 目标字符（如 '∞' / '∑'）。
+        ch: char,
+        /// 第几次出现（0 起）。
+        nth: usize,
+        /// 脉冲幅度（0 = 常亮）。
+        amp: f32,
+        /// 脉冲频率（Hz）。
+        hz: f32,
+    },
+    /// domain coloring：把复变函数压成色相 + 明度铺满矩形（V3.3 · T03 · §5.2）。
+    ///
+    /// 表按 `(domain, cols, rows, func)` **每个镜头算一次**（调用方缓存），
+    /// 推拉只在表上做仿射采样 —— 这里给的是**时间窗内的缩放曲线**。
+    DomainColoring {
+        /// 视口矩形 `(x, y, w, h)`。
+        rect: (f32, f32, f32, f32),
+        /// 数学域 `(re0, re1, im0, im1)`。
+        domain: (f64, f64, f64, f64),
+        /// 表列数。
+        cols: usize,
+        /// 表行数。
+        rows: usize,
+        /// 着色函数。
+        func: crate::domain_coloring::ColoringFunc,
+        /// 推拉起点（缩放系数）。
+        zoom_from: f64,
+        /// 推拉终点。
+        zoom_to: f64,
+        /// 时间窗 `(t0, t1)`：窗内从 `zoom_from` 线性到 `zoom_to`；窗外取端点。
+        window: (f32, f32),
+        /// 是否画边框（细线，帮助观众看出"这是一张图"）。
+        frame: bool,
+        /// 亮度系数（1 = 全亮；背景层建议 0.30–0.45）。只压 RGB 不改色相。
+        dim: f32,
+    },
+}
+
+/// 镜头内缓动（V3.3 · T04 · §6.2）：进度 ∈ [0,1] 的纯函数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraEase {
+    /// 线性。
+    #[default]
+    Linear,
+    /// 二次缓入。
+    QuadIn,
+    /// 二次缓出。
+    QuadOut,
+    /// 三次缓入缓出。
+    CubicInOut,
+}
+
+impl CameraEase {
+    /// 求值（先把 u 钳到 [0,1]，再按种类分派；无状态、确定性）。
+    pub fn apply(self, u: f32) -> f32 {
+        let u = u.max(0.0).min(1.0);
+        match self {
+            Self::Linear => u,
+            Self::QuadIn => u * u,
+            Self::QuadOut => {
+                let x = 1.0 - u;
+                1.0 - x * x
+            }
+            Self::CubicInOut => {
+                if u < 0.5 {
+                    4.0 * u * u * u
+                } else {
+                    let x = -2.0 * u + 2.0;
+                    1.0 - x * x * x / 2.0
+                }
+            }
+        }
+    }
+}
+
+/// 镜头推拉（V3.3 · T04 · §6.2）：纯函数 of 镜头内时间，作用于数学域 → Viewport。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CameraMove {
+    /// 不动（`apply_camera` 时 Viewport 逐位不变）。
+    None,
+    /// 缩放：系数从 `from` 到 `to`（1.0 = 原始域；<1 推近）。
+    Zoom { from: f32, to: f32, ease: CameraEase },
+    /// 平移：数学域中心从 `from` 到 `to`（跨度不变）。
+    Pan { from: (f64, f64), to: (f64, f64), ease: CameraEase },
+}
+
+impl Default for CameraMove {
+    fn default() -> Self {
+        Self::None
+    }
 }
 
 /// 参数联动轨负载（author::spec::Track::Param 持有）：声明 + 表达式 + 消费者。
@@ -154,6 +259,10 @@ pub struct ParamTrack {
     pub exprs: Vec<ParamExprDyn>,
     /// 四消费者描述（共享同一个 &EvalContext）。
     pub consumers: Vec<ParamConsumer>,
+    /// 镜头推拉（V3.3 · T04；默认 None = 不动，向后兼容）。
+    pub camera: CameraMove,
+    /// 镜头时长（秒；camera 归一化分母；默认 30.0）。
+    pub camera_dur: f32,
 }
 
 impl ParamTrack {
@@ -167,6 +276,8 @@ impl ParamTrack {
             params: Vec::new(),
             exprs: Vec::new(),
             consumers: Vec::new(),
+            camera: CameraMove::None,
+            camera_dur: 30.0,
         }
     }
 
@@ -185,6 +296,18 @@ impl ParamTrack {
     /// 追加消费者（链式）。
     pub fn with_consumer(mut self, c: ParamConsumer) -> Self {
         self.consumers.push(c);
+        self
+    }
+
+    /// 设置镜头推拉（链式；V3.3 · T04）。
+    pub fn with_camera(mut self, cam: CameraMove) -> Self {
+        self.camera = cam;
+        self
+    }
+
+    /// 设置镜头时长（链式；camera 归一化分母）。
+    pub fn with_camera_dur(mut self, dur: f32) -> Self {
+        self.camera_dur = dur.max(1e-6);
         self
     }
 

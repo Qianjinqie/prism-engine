@@ -10,8 +10,10 @@
 //! 求值全程纯函数：初等函数只用 `prism-math::det_*`（禁系统超越函数库），容器只用
 //! `Vec` / `BTreeMap`，浮点固定顺序折叠，`EvalContext` 构造后不可变。
 
+pub mod color;
 pub mod complex;
 pub mod components;
+pub mod domain_coloring;
 pub mod eval;
 pub mod param;
 pub mod render3d;

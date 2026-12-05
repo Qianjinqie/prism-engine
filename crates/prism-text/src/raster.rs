@@ -18,7 +18,6 @@ use prism_raster::scanline::{rasterize, FillRule};
 
 use crate::cache::GlyphCache;
 use crate::layout::{layout_text, GlyphPos, TextParams};
-use crate::math_symbols::outline_for_gid;
 use crate::ttf::{Font, Outline, OutlinePoint};
 
 /// 字形位图（设备像素空间；`alpha` 行主序 ∈ [0,255]）。
@@ -205,33 +204,25 @@ pub fn render_glyph(font: &Font, gid: u16, px_size: f32) -> GlyphBitmap {
     }
     // 字体轮廓优先（真实字形逐位不变）；空/越界 gid 时回退到
     // `math_symbols` 程序化符号表（cmap 缺失的希腊/数学符号）。
-    let outline = match font.outline(gid) {
-        Ok(o) if !o.contours.is_empty() => o,
-        _ => match outline_for_gid(gid) {
-            Some(o) => o,
-            None => return GlyphBitmap::empty(),
-        },
+    // V3.3：gid → 轮廓的解析链收敛到 `metrics::glyph_outline`（唯一实现），
+    // 与 `metrics::ink_box` 共用 ⇒ 度量与像素结构上不可能分叉。
+    let outline = match crate::metrics::glyph_outline(font, gid) {
+        Some(o) => o,
+        None => return GlyphBitmap::empty(),
     };
     if outline.contours.is_empty() {
         return GlyphBitmap::empty();
     }
     let scale = px_size / font.units_per_em() as f32;
-
-    // 字体单位 bbox（y 向上）。
-    let mut x_min = f32::INFINITY;
-    let mut x_max = f32::NEG_INFINITY;
-    let mut y_min = f32::INFINITY;
-    let mut y_max = f32::NEG_INFINITY;
-    for ring in &outline.contours {
-        for p in ring {
-            x_min = x_min.min(p.x);
-            x_max = x_max.max(p.x);
-            y_min = y_min.min(p.y);
-            y_max = y_max.max(p.y);
-        }
-    }
-    // 设备窗口（基线 y=0，向下为正）：x ∈ [x_min·s, x_max·s]，
-    // y ∈ [−y_max·s, −y_min·s]，外扩到整像素格。
+    // V3.3：墨迹盒由 `metrics::ink_box_of_outline` 给出（同一份 bbox 计算），
+    // 下方窗口由此推导 ⇒ `ink_box_matches_raster_bitmap` 恒成立。
+    let ink: crate::metrics::InkBox =
+        match crate::metrics::ink_box_of_outline(&outline, font.units_per_em(), px_size) {
+            Some(b) => b,
+            None => return GlyphBitmap::empty(),
+        };
+    // 设备窗口（基线 y=0，向下为正）：x ∈ [ink.left, ink.right]，
+    // y ∈ [ink.top, ink.bottom]，外扩到整像素格。
     //
     // i64 域计算：浮点→整数是**饱和**转换，`x1 - x0` 在 i32 下会溢出
     // panic（`x1`→`i32::MAX`、`x0`→`i32::MIN`）。经 `f64` 中间量升到 i64
@@ -239,10 +230,10 @@ pub fn render_glyph(font: &Font, gid: u16, px_size: f32) -> GlyphBitmap {
     // 注：`x0/x1/y0/y1` 之间无算术，故此处不需饱和加减；`x1 - x0` 只在
     // 坐标守卫**通过后**才计算（此时二者 ∈ [−cap, cap]，差值 ≤ 2·cap，
     // i64 远 enough，不可能溢出）。
-    let x0 = ((x_min * scale).floor() as f64) as i64;
-    let x1 = ((x_max * scale).ceil() as f64) as i64;
-    let y0 = ((-y_max * scale).floor() as f64) as i64;
-    let y1 = ((-y_min * scale).ceil() as f64) as i64;
+    let x0 = (ink.left.floor() as f64) as i64;
+    let x1 = (ink.right.ceil() as f64) as i64;
+    let y0 = (ink.top.floor() as f64) as i64;
+    let y1 = (ink.bottom.ceil() as f64) as i64;
     let cap = MAX_COORD_EDGE;
     // 窗口两端各自须在 ±cap 内：否则 `left/top` 偏移会超出可表示/可用范围，
     // 且 `Transform.tx/ty` 失去意义（局部坐标不再从 0 起）。

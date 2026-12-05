@@ -80,6 +80,8 @@ dependencies = [
 name = "prism-author"
 version = "0.1.0"
 dependencies = [
+ "prism-aesthetic",
+ "prism-anim",
  "prism-audio",
  "prism-core",
  "prism-dsl",
@@ -94,6 +96,7 @@ dependencies = [
  "prism-render",
  "prism-rt",
  "prism-text",
+ "prism-texture",
 ]
 
 [[package]]

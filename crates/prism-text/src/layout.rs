@@ -255,29 +255,29 @@ fn is_word_char(ch: char) -> bool {
 ///
 /// 两遍式：先贪心断行得行区间（含禁则修正），再统一对齐定位。
 /// 空文本产出空 `Layout`（零行零字形）。
-pub fn layout_text(font: &Font, text: &str, params: &TextParams) -> Layout {
+/// 通用文本排版内核：调用方给定 `(gid, advance_px)` 解析器，算法与旧
+/// [`layout_text`] 完全相同。
+///
+/// `advance_px` 是**不含** `letter_spacing` 的字形步进；内核统一追加字距，
+/// 因此旧入口与新字体回退入口共用同一套断行/禁则/对齐逻辑，避免两版漂移。
+pub(crate) fn layout_text_resolved<F>(
+    font: &Font,
+    text: &str,
+    params: &TextParams,
+    mut resolve: F,
+) -> Layout
+where
+    F: FnMut(char) -> (u16, f32),
+{
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let scale = params.font_size / font.units_per_em() as f32;
-    // gid 解析：字体 cmap 优先；查不到（希腊/数学符号区段缺失）时回退到
-    // `math_symbols` 程序化符号表（修复「ε/δ 渲染成 .notdef 豆腐块」）。
-    // 已覆盖字符行为逐位不变（真实字形永不走合成 gid）。
-    let gids: Vec<u16> = chars
+    // 调用方按字符给出真实 gid 与来源字体步进（合成 gid 的步进由符号表给出）。
+    let resolved: Vec<(u16, f32)> = chars.iter().map(|&c| resolve(c)).collect();
+    let gids: Vec<u16> = resolved.iter().map(|&(g, _)| g).collect();
+    let advances: Vec<f32> = resolved
         .iter()
-        .map(|&c| font.glyph_index(c).or_else(|| fallback_gid(c)).unwrap_or(0))
-        .collect();
-    // advance：合成 gid 走回退表步进宽（hmtx 对越界 id 只会钳到末项，
-    // 给出错值）；真实字形走 hmtx（逐位不变）。
-    let advances: Vec<f32> = gids
-        .iter()
-        .map(|&g| {
-            let adv_units = if g >= MATH_GID_BASE {
-                advance_for_gid(g).unwrap_or(0)
-            } else {
-                font.advance(g)
-            };
-            adv_units as f32 * scale + params.letter_spacing
-        })
+        .map(|&(_, adv)| adv + params.letter_spacing)
         .collect();
     // 前缀和：prefix[i] = Σ advances[0..i]（行宽与笔位均由差值给出，确定性）。
     let mut prefix = Vec::with_capacity(n + 1);
@@ -374,6 +374,25 @@ pub fn layout_text(font: &Font, text: &str, params: &TextParams) -> Layout {
     out.width = content_w;
     out.height = out.lines.len() as f32 * lh;
     out
+}
+
+/// 旧单字体文本排版（V3.1.2/V3.2 行为逐位不变）。
+///
+/// gid 解析：字体 cmap 优先；查不到（希腊/数学符号区段缺失）时回退到
+/// `math_symbols` 程序化符号表。已覆盖字符行为恒走真实字形。
+pub fn layout_text(font: &Font, text: &str, params: &TextParams) -> Layout {
+    let scale = params.font_size / font.units_per_em() as f32;
+    layout_text_resolved(font, text, params, |ch| {
+        let gid = font.glyph_index(ch).or_else(|| fallback_gid(ch)).unwrap_or(0);
+        // advance：合成 gid 走回退表步进宽（hmtx 对越界 id 只会钳到末项，
+        // 给出错值）；真实字形走 hmtx（逐位不变）。
+        let adv_units = if gid >= MATH_GID_BASE {
+            advance_for_gid(gid).unwrap_or(0)
+        } else {
+            font.advance(gid)
+        };
+        (gid, adv_units as f32 * scale)
+    })
 }
 
 // ---------------------------------------------------------------------------

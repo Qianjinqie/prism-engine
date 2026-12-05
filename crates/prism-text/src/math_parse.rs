@@ -462,7 +462,7 @@ impl NotationParser {
                         start,
                         ParseErrorKind::UnknownCommand(name.clone()),
                         format!(
-                            "未知命令 '\\{name}'（支持结构命令 frac / sqrt / matrix / left / right / begin / sum / prod / int 与符号名表）"
+                            "未知命令 '\\{name}'（支持结构命令 frac / sqrt / matrix / left / right / begin / sum / prod / int、希腊字母名与符号名表）"
                         ),
                     ))
                 }

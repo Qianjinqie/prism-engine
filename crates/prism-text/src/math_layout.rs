@@ -35,8 +35,10 @@
 
 use crate::layout::{baseline_metrics, BaselineMetrics};
 use crate::math_ast::{BigOpKind, MathExpr};
-use crate::math_symbols::{advance_for_gid, fallback_gid, outline_for_gid, MATH_GID_BASE, MATH_UNITS_PER_EM};
+use crate::math_fonts::{italic_codepoint_for, GlyphSource, MathFonts};
+use crate::math_symbols::{outline_for_gid, MATH_UNITS_PER_EM};
 use crate::ttf::Font;
+use crate::{FontSet, GlyphOrigin};
 
 /// 排版深度上限（防御恶意深嵌套，超限退化为空盒而非栈溢出）。
 pub const MAX_LAYOUT_DEPTH: usize = 32;
@@ -67,6 +69,22 @@ impl LayoutFeatures {
     pub const STRETCHY_RADICALS: u8 = 0b0000_1000;
     /// B5 数学间距。
     pub const MATH_SPACING: u8 = 0b0001_0000;
+    /// V3.3 大型算子限位按**墨心**居中（bit5）。
+    ///
+    /// 开启后 `layout_big_op` 的限位水平轴取算子墨迹中心（`InkBox::center_x`）
+    /// 而非 advance 中心，并在 `MathGlyph.ink` 上填墨迹盒；关闭时逐字节回 V3.2。
+    pub const INK_METRICS: u8 = 0b0010_0000;
+    /// V3.3 限位间隙「墨迹对墨迹」（bit6）。
+    ///
+    /// 开启后限位与算子的垂直间隙按**墨迹边缘**计算（并改用基座字号口径）；
+    /// 关闭时逐字节回 V3.2 的 `ink_ascent × op_size + gap × op_size`。
+    pub const BIGOP_METRICS: u8 = 0b0100_0000;
+    /// V3.3 正体算子真实 advance + 算子后薄间距（bit7）。
+    ///
+    /// 开启后正体算子的步进宽改走与**渲染同源**的 `advance_px`（hmtx / 符号表），
+    /// 并在 `Class::Op` 之后插入 `thin_space`；关闭时逐字节回 V3.2 的
+    /// `upright_advance_units`（multiscript 轮廓跨度）。
+    pub const OPERATOR_SPACING: u8 = 0b1000_0000;
 
     /// 空集（V3.1.2 原路径）。
     pub const fn empty() -> Self {
@@ -76,6 +94,15 @@ impl LayoutFeatures {
     /// 全部五项开启（V3.2 全能力档）。
     pub const fn all() -> Self {
         Self { bits: Self::ALIGN_COLUMNS | Self::AUTO_DELIMITERS | Self::UPRIGHT_OPERATORS | Self::STRETCHY_RADICALS | Self::MATH_SPACING }
+    }
+
+    /// 全部**八**项开启（V3.3 全能力档：V3.2 五 bit + 三个新媒体度量 bit）。
+    ///
+    /// 刻意与 [`Self::all`] 分开：`all()` 的位模式是 V3.2 逐字节基线的一部分
+    /// （`MathParams::v32()` 与 `v32_layout_golden.rs` 的 12 条断言都钉在它上面），
+    /// 一个字节都不能动。
+    pub const fn all_v33() -> Self {
+        Self { bits: 0b1111_1111 }
     }
 
     /// 由裸位构造（测试 / 负向自证：只关某一 bit）。
@@ -179,6 +206,19 @@ impl MathParams {
     pub fn v32() -> Self {
         Self { features: LayoutFeatures::all(), ..Self::default() }
     }
+
+    /// V3.3 全能力档：八项全开 + 限位间隙按基座口径收紧到 0.10 em。
+    ///
+    /// 相对 [`Self::v32`] 只差三处（全部由 bit 门控，可逐 bit 负向自证）：
+    /// - `INK_METRICS`：限位按算子**墨心**居中；
+    /// - `BIGOP_METRICS`：限位间隙墨迹对墨迹（口径 = 基座字号）；
+    /// - `OPERATOR_SPACING`：正体算子真实 advance + 算子后薄间距。
+    ///
+    /// `limit_gap` 取 0.10：V3.2 是 0.12 × **算子**字号（24 px 基座下 5.86 px 实测
+    /// 墨迹间隙 = 0.244 em），V3.3 改为 0.10 × **基座**字号（= 2.4 px = 0.10 em）。
+    pub fn v33() -> Self {
+        Self { features: LayoutFeatures::all_v33(), limit_gap: 0.10, ..Self::default() }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +282,18 @@ pub struct MathGlyph {
     pub advance: f32,
     /// 结构角色。
     pub role: GlyphRole,
+    /// 墨迹盒（相对笔位 / 基线；V3.3 · F2）。
+    ///
+    /// 只有 `INK_METRICS` / `BIGOP_METRICS` 开启时的大型算子本体才填（供下游
+    /// 自证「限位真的按墨心居中」）；其余路径恒 `None` ⇒ V3.2 逐字节基线不变
+    /// （`MathLayout` 的 `PartialEq` 因此逐字段不变）。
+    pub ink: Option<crate::metrics::InkBox>,
+    /// 字形来源（V3.3 · 字体系统）：gid 来自回退链哪个槽位 / 手绘合成。
+    ///
+    /// 渲染时据此从对应字体取轮廓，`advance_px` 据此取对应字体 hmtx/upem。
+    /// 单字体旧路径恒 `Chain(0)`（真实字形）或 `Synthetic`（手绘）——与历史
+    /// `resolve_gid`（cmap 优先 → 符号表）逐位对应，故 V3.2 基线不变。
+    pub source: GlyphSource,
 }
 
 /// 规则线（分式线 / 根号横线）：水平线段 + 粗细。
@@ -307,6 +359,19 @@ impl MathLayout {
     /// 指定角色的全部字形。
     pub fn glyphs_with_role(&self, role: GlyphRole) -> impl Iterator<Item = &MathGlyph> {
         self.glyphs.iter().filter(move |g| g.role == role)
+    }
+
+    /// 指定字符的全部**字形下标**（按阅读序；V3.3 · F6 公式符号定位）。
+    ///
+    /// 供 `ParamConsumer::FormulaSpot` 把「第 n 次出现的某字符」映射到字形，
+    /// 从而在**该字形的墨迹盒**内做脉冲增亮（不引入运行时推断，纯纯函数）。
+    pub fn glyph_indices_of(&self, ch: char) -> Vec<usize> {
+        self.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.ch == ch)
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// 内容盒高（ascent + descent，px）。
@@ -389,14 +454,32 @@ pub fn layout_math_v32(font: &Font, expr: &MathExpr) -> MathLayout {
 /// 排版公式（特性开关版；`layout_math` 的实现主体）。
 ///
 /// B1 列锚点从顶层 `Align` 节点提取（不侵入递归签名，旧 AST 恒空 columns）。
+///
+/// V3.3：内部把 `&Font` 包成单元素 [`MathFonts::Single`]（= 单元素 FontSet），
+/// 解析统一走 [`FontSet::resolve_glyph`] 等价链；V3.2 逐字节基线不变。
 pub fn layout_math_with_features(font: &Font, expr: &MathExpr, params: &MathParams) -> MathLayout {
+    let fonts = MathFonts::Single(font);
+    layout_math_in_fonts(&fonts, expr, params)
+}
+
+/// 排版公式（**多字体回退链版**，V3.3 · 字体系统）。
+///
+/// 三层优先级（用户导入 → 内置 OFL 兜底 → 手绘残余）由传入的 `FontSet` 承载。
+/// 每个 `MathGlyph.source` 记住来源槽位，渲染时据此从对应字体取轮廓 / hmtx。
+pub fn layout_math_with_fontset(set: &FontSet, expr: &MathExpr, params: &MathParams) -> MathLayout {
+    let fonts = MathFonts::Set(set);
+    layout_math_in_fonts(&fonts, expr, params)
+}
+
+/// 统一排版主体（单字体 / 多字体链共用）。
+pub fn layout_math_in_fonts(fonts: &MathFonts, expr: &MathExpr, params: &MathParams) -> MathLayout {
     if !params.font_size.is_finite() || params.font_size <= 0.0 {
         return MathLayout::default();
     }
-    let b: MBox = layout_expr(font, expr, params.font_size, params, 0);
+    let b: MBox = layout_expr(fonts, expr, params.font_size, params, 0);
     let columns: Vec<f32> = if params.features.has(LayoutFeatures::ALIGN_COLUMNS) {
         if let MathExpr::Align { rows } = expr {
-            align_columns(font, rows, params)
+            align_columns(fonts, rows, params)
         } else {
             Vec::new()
         }
@@ -509,27 +592,46 @@ fn upright_advance_units(ch: char) -> u16 {
 // 字形度量
 // ---------------------------------------------------------------------------
 
-/// 字符 → gid（字体 cmap 优先，缺字回退合成符号表，双缺失 → 0 = .notdef）。
-fn resolve_gid(font: &Font, ch: char) -> u16 {
-    font.glyph_index(ch).or_else(|| fallback_gid(ch)).unwrap_or(0)
+/// 字符 → 字形来源（**统一走 FontSet 回退链**：cmap 优先 → 内置兜底 → 手绘残余）。
+///
+/// `MathFonts::Single(font)` 是旧 `layout_math(&Font, ...)` 内部包的单元素链，
+/// 语义与历史 `resolve_gid` 逐位对应（cmap 命中 gid ≠ 0 ⇒ Chain(0)；否则
+/// `fallback_gid` ⇒ Synthetic），故 V3.2 golden 逐字节不变。
+fn resolve_gid(fonts: &MathFonts, ch: char) -> GlyphSource {
+    fonts.resolve_or_fallback(ch)
 }
 
-/// gid 的步进宽（px）：合成 gid 走符号表（字体单位 1000），真实字形走 hmtx。
-fn advance_px(font: &Font, gid: u16, size: f32) -> f32 {
-    let (units, upem): (u16, f32) = if gid >= MATH_GID_BASE {
-        (advance_for_gid(gid).unwrap_or(0), MATH_UNITS_PER_EM as f32)
-    } else {
-        (font.advance(gid), font.units_per_em() as f32)
-    };
-    units as f32 * (size / upem)
+/// 字形解析用的实际码位（V3.3 LaTeX 斜体规则）。
+///
+/// 变量 / 小写希腊走数学斜体码位；数字、函数名（调用方传 `upright=true`）、
+/// 大写希腊与符号不受影响。仅 `MathFonts::Set` 路径生效，旧 `&Font` 路径
+/// 保持 V3.2 逐字节稳定。`MathGlyph.ch` 仍保留原始字符，便于定位与高亮。
+fn glyph_codepoint(fonts: &MathFonts, ch: char, upright: bool) -> char {
+    if upright {
+        return ch;
+    }
+    italic_codepoint_for(fonts, ch).unwrap_or(ch)
+}
+
+/// 字形步进宽（px）：按**各自来源字体**的 hmtx/upem 换算（合成走符号表）。
+fn advance_px(fonts: &MathFonts, src: &GlyphSource, size: f32) -> f32 {
+    fonts.advance_px(src, size)
+}
+
+/// 字形墨迹盒：按**各自来源字体**的轮廓 / upem 取（合成走符号表）。
+fn glyph_ink(fonts: &MathFonts, src: &GlyphSource, size: f32) -> Option<crate::metrics::InkBox> {
+    fonts.ink_box(src, size)
 }
 
 /// 单字盒（一个字形 + 墨迹上下伸）。
-fn leaf(font: &Font, ch: char, size: f32, role: GlyphRole, params: &MathParams) -> MBox {
-    let gid: u16 = resolve_gid(font, ch);
-    let adv: f32 = advance_px(font, gid, size);
+fn leaf(fonts: &MathFonts, ch: char, size: f32, role: GlyphRole, params: &MathParams) -> MBox {
+    let glyph_ch: char = glyph_codepoint(fonts, ch, false);
+    let src: GlyphSource = resolve_gid(fonts, glyph_ch);
+    let adv: f32 = advance_px(fonts, &src, size);
     MBox {
-        glyphs: vec![MathGlyph { ch, gid, x: 0.0, y: 0.0, size, advance: adv, role }],
+        glyphs: vec![MathGlyph {
+            ch, gid: src.gid, x: 0.0, y: 0.0, size, advance: adv, role, ink: None, source: src,
+        }],
         rules: Vec::new(),
         width: adv,
         ascent: params.ink_ascent * size,
@@ -542,7 +644,7 @@ fn leaf(font: &Font, ch: char, size: f32, role: GlyphRole, params: &MathParams) 
 /// B3：当 `UPRIGHT_OPERATORS` 开启且 `role == Base` 且 `text` 是正体算子名时，
 /// 逐字角色改为 `UprightOperator`，字形宽度取 roman 轮廓（与斜体可区分）。
 fn text_box(
-    font: &Font,
+    fonts: &MathFonts,
     text: &str,
     size: f32,
     role: GlyphRole,
@@ -551,15 +653,27 @@ fn text_box(
     let upright = params.features.has(LayoutFeatures::UPRIGHT_OPERATORS)
         && role == GlyphRole::Base
         && is_upright_operator(text);
+    // V3.3 · F5(a)：`OPERATOR_SPACING` 开启时正体算子走**与渲染同源**的
+    // advance（`advance_px`：字体 hmtx / 合成符号表）。V3.2 用的是
+    // `upright_advance_units`（multiscript 轮廓跨度），与真正渲染的字形不是
+    // 同一份数据：`a/r/g` 被压到真实宽的 ~72%，`\arg s` 里 `g` 的墨迹溢出
+    // 自己的 advance 4.6 px，压在 `s` 上（屏幕读作 `args`）。
+    let same_source_advance = params.features.has(LayoutFeatures::OPERATOR_SPACING);
     let mut out: MBox = MBox::default();
     for ch in text.chars() {
         if upright {
-            let gid: u16 = resolve_gid(font, ch);
-            let units: u16 = upright_advance_units(ch);
-            let adv: f32 = units as f32 * (size / MATH_UNITS_PER_EM as f32);
+            let src: GlyphSource = resolve_gid(fonts, ch);
+            let adv: f32 = if same_source_advance {
+                advance_px(fonts, &src, size)
+            } else {
+                let units: u16 = upright_advance_units(ch);
+                units as f32 * (size / MATH_UNITS_PER_EM as f32)
+            };
             let glyph = MathGlyph {
-                ch, gid, x: 0.0, y: 0.0, size, advance: adv,
+                ch, gid: src.gid, x: 0.0, y: 0.0, size, advance: adv,
                 role: GlyphRole::UprightOperator,
+                ink: None,
+                source: src,
             };
             let b = MBox {
                 glyphs: vec![glyph], rules: Vec::new(), width: adv,
@@ -567,7 +681,9 @@ fn text_box(
             };
             out.append(&b, 0.0);
         } else {
-            let b: MBox = leaf(font, ch, size, role, params);
+            // 变量斜体：`leaf` 内部按 `glyph_codepoint(..., upright=false)` 解析；
+            // 正体算子分支（上）保持原码位，函数名 Never 斜。
+            let b: MBox = leaf(fonts, ch, size, role, params);
             out.append(&b, 0.0);
         }
     }
@@ -593,6 +709,11 @@ enum Class {
     Close,
     /// 标点（, ; :）。
     Punct,
+    /// 正体算子名（`\arg \sin \lim` …；V3.3 · F5(b)）。
+    ///
+    /// 与 `Ord` 的区别只在**后继间距**：LaTeX 里算子名是 Op 原子，其后接普通
+    /// 原子时插 `thin_space`（`\arg s` / `\sin x` / `\lim f`）。
+    Op,
 }
 
 /// 表达式**首**原子的类别。
@@ -613,6 +734,10 @@ fn last_class(e: &MathExpr) -> Class {
 
 /// 单节点原子类别。
 fn atom_class(e: &MathExpr) -> Class {
+    // 正体算子名优先判定：`Ident("arg")` 及其上下标形式（`\lim_{x→0}` 的基座）。
+    if is_operator_atom(e) {
+        return Class::Op;
+    }
     let ch: Option<char> = match e {
         MathExpr::Sym(c) | MathExpr::Text(c) => Some(*c),
         _ => None,
@@ -630,15 +755,42 @@ fn atom_class(e: &MathExpr) -> Class {
     }
 }
 
+/// 是否「正体算子名原子」：`Ident("arg")` 或以其为基座的上下标（V3.3 · F5b）。
+fn is_operator_atom(e: &MathExpr) -> bool {
+    match e {
+        MathExpr::Ident(s) => is_upright_operator(s),
+        MathExpr::Sub(base, _) | MathExpr::Sup(base, _) | MathExpr::SubSup(base, _, _) => {
+            is_operator_atom(base)
+        }
+        _ => false,
+    }
+}
+
 /// 相邻原子间距（px）：二元算子 / 关系符两侧呼吸，标点后薄间距，括号内侧贴合。
+///
+/// V3.3 · F5(b)：`OPERATOR_SPACING` 开启时 `(Op, Ord)` 插 `thin_space`
+/// （`\arg s` / `\sin x` / `\lim f`）；关闭时 `Op` 降级为 `Ord`，逐字节回 V3.2。
 fn space_between(prev: Class, next: Class, size: f32, params: &MathParams) -> f32 {
-    use Class::{Bin, Close, Open, Punct, Rel};
+    use Class::{Bin, Close, Open, Op, Punct, Rel};
+    let on: bool = params.features.has(LayoutFeatures::OPERATOR_SPACING);
+    let (prev, next) = if on {
+        (prev, next)
+    } else {
+        // 关闭时 Op 视同 Ord（V3.2 没有 Op 类别，位模式必须等价）。
+        let demote = |c: Class| if c == Op { Class::Ord } else { c };
+        (demote(prev), demote(next))
+    };
     let k: f32 = match (prev, next) {
         (Open, _) | (_, Close) => 0.0,
         (Bin, Bin) => 0.0,
         (Bin, _) | (_, Bin) => params.med_space,
         (Rel, _) | (_, Rel) => params.thick_space,
         (Punct, _) => params.thin_space,
+        // 算子名之后的普通原子：薄间距（`\arg s`，V3.3）。
+        // 大算子之后的**任何**后续原子同理（`\sum \frac`、`\prod (1-…)`）：
+        // V3.2 没有 Op 类别，限位盒与后继原子直接贴死，抽帧里是「∏(1-p^-s)」
+        // 与「n=1n」两处粘连。TeX 口径 Op–Ord / Op–Open / Op–Inner 均为 thin。
+        (Op, _) => params.thin_space,
         _ => 0.0,
     };
     k * size
@@ -649,7 +801,7 @@ fn space_between(prev: Class, next: Class, size: f32, params: &MathParams) -> f3
 // ---------------------------------------------------------------------------
 
 /// 递归排版一个表达式（返回相对自身基线左缘的盒）。
-fn layout_expr(font: &Font, expr: &MathExpr, size: f32, params: &MathParams, depth: usize) -> MBox {
+fn layout_expr(fonts: &MathFonts, expr: &MathExpr, size: f32, params: &MathParams, depth: usize) -> MBox {
     if depth > MAX_LAYOUT_DEPTH {
         return MBox::default();
     }
@@ -659,7 +811,7 @@ fn layout_expr(font: &Font, expr: &MathExpr, size: f32, params: &MathParams, dep
             let mut out: MBox = MBox::default();
             let mut prev: Option<Class> = None;
             for item in items {
-                let b: MBox = layout_expr(font, item, size, params, depth + 1);
+                let b: MBox = layout_expr(fonts, item, size, params, depth + 1);
                 if b.glyphs.is_empty() && b.rules.is_empty() {
                     continue; // 空槽（空单元）不参与间距
                 }
@@ -672,20 +824,20 @@ fn layout_expr(font: &Font, expr: &MathExpr, size: f32, params: &MathParams, dep
             }
             out
         }
-        MathExpr::Ident(s) => text_box(font, s, size, base_role, params),
-        MathExpr::Num(s) => text_box(font, s, size, base_role, params),
-        MathExpr::Sym(c) | MathExpr::Text(c) => leaf(font, *c, size, base_role, params),
-        MathExpr::Sup(base, sup) => layout_scripts(font, base, None, Some(sup), size, params, depth),
-        MathExpr::Sub(base, sub) => layout_scripts(font, base, Some(sub), None, size, params, depth),
+        MathExpr::Ident(s) => text_box(fonts, s, size, base_role, params),
+        MathExpr::Num(s) => text_box(fonts, s, size, base_role, params),
+        MathExpr::Sym(c) | MathExpr::Text(c) => leaf(fonts, *c, size, base_role, params),
+        MathExpr::Sup(base, sup) => layout_scripts(fonts, base, None, Some(sup), size, params, depth),
+        MathExpr::Sub(base, sub) => layout_scripts(fonts, base, Some(sub), None, size, params, depth),
         MathExpr::SubSup(base, sub, sup) => {
-            layout_scripts(font, base, Some(sub), Some(sup), size, params, depth)
+            layout_scripts(fonts, base, Some(sub), Some(sup), size, params, depth)
         }
-        MathExpr::Frac(num, den) => layout_frac(font, num, den, size, params, depth),
+        MathExpr::Frac(num, den) => layout_frac(fonts, num, den, size, params, depth),
         MathExpr::Sqrt { index, body } => {
-            layout_sqrt(font, index.as_deref(), body, size, params, depth)
+            layout_sqrt(fonts, index.as_deref(), body, size, params, depth)
         }
         MathExpr::BigOp { op, sub, sup } => layout_big_op(
-            font,
+            fonts,
             *op,
             sub.as_deref(),
             sup.as_deref(),
@@ -693,12 +845,12 @@ fn layout_expr(font: &Font, expr: &MathExpr, size: f32, params: &MathParams, dep
             params,
             depth,
         ),
-        MathExpr::Matrix(m) => layout_matrix(font, m, size, params, depth),
+        MathExpr::Matrix(m) => layout_matrix(fonts, m, size, params, depth),
         // V3.2 · P0-a 新节点：基础分支（T02 由 LayoutFeatures 强化自适应高度 / 列对齐）。
         MathExpr::Delimited { left, inner, right } => {
-            layout_delimited(font, *left, inner, *right, size, params, depth)
+            layout_delimited(fonts, *left, inner, *right, size, params, depth)
         }
-        MathExpr::Align { rows } => layout_align(font, rows, size, params, depth),
+        MathExpr::Align { rows } => layout_align(fonts, rows, size, params, depth),
     }
 }
 
@@ -708,7 +860,7 @@ fn layout_expr(font: &Font, expr: &MathExpr, size: f32, params: &MathParams, dep
 /// 覆盖内容 ascent+descent），角色标 `Delimiter`，宽度经 `outline_for_gid`
 /// 的纵向段存在性确认（合成定界符轮廓可拉伸）。关闭时逐字走基础路径。
 fn layout_delimited(
-    font: &Font,
+    fonts: &MathFonts,
     left: char,
     inner: &MathExpr,
     right: char,
@@ -716,7 +868,7 @@ fn layout_delimited(
     params: &MathParams,
     depth: usize,
 ) -> MBox {
-    let body: MBox = layout_expr(font, inner, size, params, depth + 1);
+    let body: MBox = layout_expr(fonts, inner, size, params, depth + 1);
     let auto = params.features.has(LayoutFeatures::AUTO_DELIMITERS);
     let mut out: MBox = MBox::default();
     // 定界符目标高度 = max(内容包围盒, 最小 1em)，换算成字号。
@@ -729,16 +881,16 @@ fn layout_delimited(
     let delim_role = if auto { GlyphRole::Delimiter } else { GlyphRole::Base };
     // 轮廓存在性确认（合成定界符表在则纵向可拉伸；不参与几何，仅保证链路可达）。
     let _outline_ok = |ch: char| -> bool {
-        let gid = resolve_gid(font, ch);
-        outline_for_gid(gid).is_some()
+        let src = resolve_gid(fonts, ch);
+        outline_for_gid(src.gid).is_some()
     };
     if left != '.' {
-        let l: MBox = leaf(font, left, delim_size, delim_role, params);
+        let l: MBox = leaf(fonts, left, delim_size, delim_role, params);
         out.append(&l, 0.0);
     }
     out.append(&body, params.thin_space * size);
     if right != '.' {
-        let r: MBox = leaf(font, right, delim_size, delim_role, params);
+        let r: MBox = leaf(fonts, right, delim_size, delim_role, params);
         out.append(&r, params.thin_space * size);
     }
     if auto {
@@ -753,16 +905,16 @@ fn layout_delimited(
 /// 单元内等号字形的实际 x，所有行取最大值作锚点。改任一行左侧长度，
 /// 锚点由最长行决定，故等号列位保持不变。
 fn align_columns(
-    font: &Font,
+    fonts: &MathFonts,
     rows: &[crate::math_ast::AlignRow],
     params: &MathParams,
 ) -> Vec<f32> {
-    align_columns_at(font, rows, params.font_size, params)
+    align_columns_at(fonts, rows, params.font_size, params)
 }
 
 /// `align_columns` 的指定字号版本。
 fn align_columns_at(
-    font: &Font,
+    fonts: &MathFonts,
     rows: &[crate::math_ast::AlignRow],
     size: f32,
     params: &MathParams,
@@ -785,7 +937,7 @@ fn align_columns_at(
             // 整行排版（与 layout_align 第一步逐字一致），测等号 x。
             let mut rb: MBox = MBox::default();
             for cell in &row.cells {
-                let b: MBox = layout_expr(font, cell, size, params, 1);
+                let b: MBox = layout_expr(fonts, cell, size, params, 1);
                 rb.append(&b, params.med_space * size);
             }
             let x: f32 = rb.glyphs.iter().filter(|g| g.ch == '=').map(|g| g.x).fold(0.0f32, f32::max);
@@ -798,7 +950,7 @@ fn align_columns_at(
 
 /// 多行对齐排版：默认逐行堆叠；`ALIGN_COLUMNS` 开启时按 `anchor_col` 对齐等号列（B1）。
 fn layout_align(
-    font: &Font,
+    fonts: &MathFonts,
     rows: &[crate::math_ast::AlignRow],
     size: f32,
     params: &MathParams,
@@ -812,7 +964,7 @@ fn layout_align(
     for row in rows {
         let mut rb: MBox = MBox::default();
         for cell in &row.cells {
-            let cb: MBox = layout_expr(font, cell, size, params, depth + 1);
+            let cb: MBox = layout_expr(fonts, cell, size, params, depth + 1);
             rb.append(&cb, params.med_space * size);
         }
         let eqx: f32 = rb.glyphs.iter().filter(|g| g.ch == '=').map(|g| g.x).fold(0.0f32, f32::max);
@@ -850,7 +1002,7 @@ fn layout_align(
 
 /// 上下标排版：基座 + 右上 / 右下脚本盒。
 fn layout_scripts(
-    font: &Font,
+    fonts: &MathFonts,
     base: &MathExpr,
     sub: Option<&MathExpr>,
     sup: Option<&MathExpr>,
@@ -858,7 +1010,7 @@ fn layout_scripts(
     params: &MathParams,
     depth: usize,
 ) -> MBox {
-    let mut b: MBox = layout_expr(font, base, size, params, depth + 1);
+    let mut b: MBox = layout_expr(fonts, base, size, params, depth + 1);
     let script_size: f32 = size * params.script_scale;
     let kern: f32 = params.thin_space * size; // 基座与脚本之间的薄间隙
     // B5：MATH_SPACING 开启时叠加 italic correction（默认 0 → 逐字节同旧路径）。
@@ -872,12 +1024,12 @@ fn layout_scripts(
     let base_descent: f32 = b.descent;
 
     let mut sup_box: Option<MBox> = sup.map(|e| {
-        let mut sb: MBox = layout_expr(font, e, script_size, params, depth + 1);
+        let mut sb: MBox = layout_expr(fonts, e, script_size, params, depth + 1);
         sb.set_role(GlyphRole::Script);
         sb
     });
     let mut sub_box: Option<MBox> = sub.map(|e| {
-        let mut sb: MBox = layout_expr(font, e, script_size, params, depth + 1);
+        let mut sb: MBox = layout_expr(fonts, e, script_size, params, depth + 1);
         sb.set_role(GlyphRole::Script);
         sb
     });
@@ -909,7 +1061,7 @@ fn layout_scripts(
 
 /// 分式排版：线上分子、线下分母，各自居中于分数线。
 fn layout_frac(
-    font: &Font,
+    fonts: &MathFonts,
     num: &MathExpr,
     den: &MathExpr,
     size: f32,
@@ -917,8 +1069,8 @@ fn layout_frac(
     depth: usize,
 ) -> MBox {
     let inner_size: f32 = size * 0.95; // 分子 / 分母相对基座略缩（观感接近 LaTeX）
-    let mut num_box: MBox = layout_expr(font, num, inner_size, params, depth + 1);
-    let mut den_box: MBox = layout_expr(font, den, inner_size, params, depth + 1);
+    let mut num_box: MBox = layout_expr(fonts, num, inner_size, params, depth + 1);
+    let mut den_box: MBox = layout_expr(fonts, den, inner_size, params, depth + 1);
     num_box.set_role(GlyphRole::Numerator);
     den_box.set_role(GlyphRole::Denominator);
 
@@ -960,14 +1112,14 @@ fn layout_frac(
 
 /// 根号排版：伸展的 √ + 覆盖被开方体的横线（+ 可选根指数）。
 fn layout_sqrt(
-    font: &Font,
+    fonts: &MathFonts,
     index: Option<&MathExpr>,
     body: &MathExpr,
     size: f32,
     params: &MathParams,
     depth: usize,
 ) -> MBox {
-    let mut body_box: MBox = layout_expr(font, body, size, params, depth + 1);
+    let mut body_box: MBox = layout_expr(fonts, body, size, params, depth + 1);
     body_box.set_role(GlyphRole::Radicand);
 
     // B4：STRETCHY_RADICALS 开启时加大 padding（横幅/右钩随高度显著伸缩），
@@ -983,7 +1135,7 @@ fn layout_sqrt(
     let overline_y: f32 = body_box.ascent + pad;
     // √ 纵向伸展：使其墨迹上伸覆盖横线（rad_size · ink_ascent ≥ overline_y）。
     let rad_size: f32 = (overline_y / params.ink_ascent).max(size);
-    let rad_box: MBox = leaf(font, '√', rad_size, GlyphRole::Radical, params);
+    let rad_box: MBox = leaf(fonts, '√', rad_size, GlyphRole::Radical, params);
     let rad_w: f32 = rad_box.width;
 
     let right_pad: f32 = pad * 0.5;
@@ -1020,7 +1172,7 @@ fn layout_sqrt(
     // 根指数：缩到 sqrt_index_scale，贴横线左上方。
     if let Some(idx) = index {
         let idx_size: f32 = size * params.sqrt_index_scale;
-        let mut idx_box: MBox = layout_expr(font, idx, idx_size, params, depth + 1);
+        let mut idx_box: MBox = layout_expr(fonts, idx, idx_size, params, depth + 1);
         idx_box.set_role(GlyphRole::Index);
         let idx_dy: f32 = overline_y + thickness * 0.5 + params.thin_space * size * 0.25;
         idx_box.shift(0.0, idx_dy);
@@ -1035,9 +1187,44 @@ fn layout_sqrt(
     out
 }
 
+/// 盒内全部字形的墨迹并集（**数学坐标**：`(x0, y0, x1, y1)`，y 向上）。
+///
+/// 返回 `None` = 盒内没有任何可解析墨迹的字形（调用方退回盒尺寸启发值）。
+fn mbox_ink(fonts: &MathFonts, b: &MBox) -> Option<(f32, f32, f32, f32)> {
+    let mut x0: f32 = f32::INFINITY;
+    let mut y0: f32 = f32::INFINITY;
+    let mut x1: f32 = f32::NEG_INFINITY;
+    let mut y1: f32 = f32::NEG_INFINITY;
+    let mut any: bool = false;
+    for g in &b.glyphs {
+        if let Some(ink) = glyph_ink(fonts, &g.source, g.size) {
+            any = true;
+            x0 = x0.min(g.x + ink.left);
+            x1 = x1.max(g.x + ink.right);
+            // 设备方向（y 向下）→ 数学方向（y 向上）：上缘 = g.y − ink.top。
+            y0 = y0.min(g.y - ink.bottom);
+            y1 = y1.max(g.y - ink.top);
+        }
+    }
+    if any {
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
 /// 大型算子排版：放大算子 + 上下限正上 / 正下居中堆叠。
+///
+/// # V3.3 的两处修复（各自 bit 门控，关闭时逐字节等于 V3.2）
+/// - `INK_METRICS`：限位的水平轴从 **advance 中心**换成**墨迹中心**
+///   （`InkBox::center_x`）。原因：合成字形的 advance 与墨迹各自独立给定，
+///   `∫` 的墨心比 advance 中心右移 ≈ 2.7 px（24 px 基座），限位整体左偏；
+/// - `BIGOP_METRICS`：限位与算子的垂直间隙从「盒启发值」换成**墨迹对墨迹**，
+///   且口径由 `× op_size` 改为 `× size`（基座）。原因：V3.2 的
+///   `ink_ascent(0.70) × op_size + limit_gap(0.12) × op_size` 在 `\sum` 上
+///   给出 5.86 px 墨迹间隙 = 0.244 em（LaTeX display 档约 0.15 em）。
 fn layout_big_op(
-    font: &Font,
+    fonts: &MathFonts,
     op: BigOpKind,
     sub: Option<&MathExpr>,
     sup: Option<&MathExpr>,
@@ -1046,20 +1233,53 @@ fn layout_big_op(
     depth: usize,
 ) -> MBox {
     let op_size: f32 = size * params.big_op_scale;
-    let mut op_box: MBox = leaf(font, op.symbol(), op_size, GlyphRole::BigOp, params);
+    let mut op_box: MBox = leaf(fonts, op.symbol(), op_size, GlyphRole::BigOp, params);
     let limit_size: f32 = size * params.script_scale;
-    let gap: f32 = params.limit_gap * op_size;
+    let ink_center: bool = params.features.has(LayoutFeatures::INK_METRICS);
+    let ink_gap: bool = params.features.has(LayoutFeatures::BIGOP_METRICS);
+    let need_ink: bool = ink_center || ink_gap;
+    // 间隙口径：V3.2 = limit_gap × 算子字号；V3.3 = limit_gap × 基座字号。
+    let gap: f32 = if ink_gap {
+        params.limit_gap * size
+    } else {
+        params.limit_gap * op_size
+    };
+
+    let op_source: GlyphSource = op_box.glyphs.first().map(|g| g.source)
+        .unwrap_or(GlyphSource { gid: 0, origin: GlyphOrigin::Synthetic });
+    let op_ink: Option<crate::metrics::InkBox> =
+        if need_ink { glyph_ink(fonts, &op_source, op_size) } else { None };
+    if ink_center {
+        if let (Some(ink), Some(g)) = (op_ink, op_box.glyphs.first_mut()) {
+            g.ink = Some(ink);
+        }
+    }
 
     let mut sup_box: Option<MBox> =
-        sup.map(|e| layout_expr(font, e, limit_size, params, depth + 1));
+        sup.map(|e| layout_expr(fonts, e, limit_size, params, depth + 1));
     let mut sub_box: Option<MBox> =
-        sub.map(|e| layout_expr(font, e, limit_size, params, depth + 1));
+        sub.map(|e| layout_expr(fonts, e, limit_size, params, depth + 1));
     if let Some(b) = sup_box.as_mut() {
         b.set_role(GlyphRole::UpperLimit);
     }
     if let Some(b) = sub_box.as_mut() {
         b.set_role(GlyphRole::LowerLimit);
     }
+    // 限位墨迹（并集；数学坐标，相对各自基线）。两个 bit 任一开启就需要。
+    let sup_ink: Option<(f32, f32, f32, f32)> =
+        if need_ink { sup_box.as_ref().and_then(|b| mbox_ink(fonts, b)) } else { None };
+    let sub_ink: Option<(f32, f32, f32, f32)> =
+        if need_ink { sub_box.as_ref().and_then(|b| mbox_ink(fonts, b)) } else { None };
+    // 限位盒的水平中心（相对限位盒左缘）：V3.2 = advance 盒中心；
+    // V3.3 = 限位**墨迹**中心（这样「上下限墨心 == 算子墨心」是精确恒等式，
+    // 而不是被限位字形自身的 ink/advance 偏心污染到 0.2–0.4 px 的近似）。
+    let limit_center = |b: &MBox, ink: Option<(f32, f32, f32, f32)>| -> f32 {
+        if ink_center {
+            ink.map_or(b.width * 0.5, |(x0, _, x1, _)| (x0 + x1) * 0.5)
+        } else {
+            b.width * 0.5
+        }
+    };
 
     // 内容宽 = 算子 / 上限 / 下限三者最宽（算子自身在槽内居中）。
     let mut inner: f32 = op_box.width;
@@ -1074,25 +1294,59 @@ fn layout_big_op(
     op_box.shift(op_dx, 0.0);
     let op_ascent: f32 = op_box.ascent;
     let op_descent: f32 = op_box.descent;
+    // 限位水平轴（相对算子笔位）：V3.2 = advance 中心；V3.3 = 墨迹中心。
+    let axis_x: f32 = if ink_center {
+        op_ink.map_or(op_box.width * 0.5, |i| i.center_x())
+    } else {
+        op_box.width * 0.5
+    };
 
     let mut out: MBox = MBox::default();
     let mut asc: f32 = op_ascent;
     let mut desc: f32 = op_descent;
     if let Some(b) = sup_box.as_mut() {
-        let dy: f32 = op_ascent + gap;
-        let dx: f32 = (inner - b.width) * 0.5;
+        let dy: f32 = if ink_gap {
+            // 墨迹对墨迹：上限墨迹下缘 距 算子墨迹上缘 gap。
+            let op_asc_ink: f32 = op_ink.map_or(op_ascent, |i| i.ink_ascent());
+            let sup_y0: f32 = sup_ink.map_or(-b.descent, |(_, y0, _, _)| y0);
+            op_asc_ink + gap - sup_y0
+        } else {
+            op_ascent + gap
+        };
+        let dx: f32 = if ink_center {
+            op_dx + axis_x - limit_center(b, sup_ink)
+        } else {
+            (inner - b.width) * 0.5
+        };
         b.shift(dx, dy);
         asc = asc.max(dy + b.ascent);
+        if let Some((_, _, _, y1)) = sup_ink {
+            asc = asc.max(dy + y1);
+        }
         out.glyphs.extend(b.glyphs.iter().cloned());
         out.rules.extend(b.rules.iter().cloned());
     }
     out.glyphs.extend(op_box.glyphs);
     out.rules.extend(op_box.rules);
     if let Some(b) = sub_box.as_mut() {
-        let dy: f32 = -(op_descent + gap + b.ascent);
-        let dx: f32 = (inner - b.width) * 0.5;
+        let dy: f32 = if ink_gap {
+            // 墨迹对墨迹：下限墨迹上缘 距 算子墨迹下缘 gap。
+            let op_desc_ink: f32 = op_ink.map_or(op_descent, |i| i.ink_descent());
+            let sub_y1: f32 = sub_ink.map_or(b.ascent, |(_, _, _, y1)| y1);
+            -(op_desc_ink + gap) - sub_y1
+        } else {
+            -(op_descent + gap + b.ascent)
+        };
+        let dx: f32 = if ink_center {
+            op_dx + axis_x - limit_center(b, sub_ink)
+        } else {
+            (inner - b.width) * 0.5
+        };
         b.shift(dx, dy);
         desc = desc.max(-dy + b.descent);
+        if let Some((_, y0, _, _)) = sub_ink {
+            desc = desc.max(-(dy + y0));
+        }
         out.glyphs.extend(b.glyphs.iter().cloned());
         out.rules.extend(b.rules.iter().cloned());
     }
@@ -1104,7 +1358,7 @@ fn layout_big_op(
 
 /// 矩阵排版：列宽取列内最大、同列单元居中、行基线累加。
 fn layout_matrix(
-    font: &Font,
+    fonts: &MathFonts,
     m: &crate::math_ast::MatrixExpr,
     size: f32,
     params: &MathParams,
@@ -1117,7 +1371,7 @@ fn layout_matrix(
         let mut row: Vec<MBox> = Vec::with_capacity(m.cols);
         for c in 0..m.cols {
             let e: &MathExpr = m.cell(r, c).unwrap_or(&empty);
-            let mut b: MBox = layout_expr(font, e, cell_size, params, depth + 1);
+            let mut b: MBox = layout_expr(fonts, e, cell_size, params, depth + 1);
             b.set_role(GlyphRole::Matrix);
             row.push(b);
         }

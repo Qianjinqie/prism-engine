@@ -1,0 +1,15 @@
+# 用户导入的字体目录（运行时资产，不入库；含 LPPL 字体的本地副本）
+# 合规硬约束：Latin Modern Math（LPPL/GUST）二进制绝不进仓库。
+.prism/
+
+# 构建期临时产物
+target/
+*.tmp
+
+# 运行时日志
+*.log
+
+# 出片产物与本地预览（大体积，不入库；母版/预览由用户本地或 Release 分发）
+*.mp4
+output/
+gallery.png

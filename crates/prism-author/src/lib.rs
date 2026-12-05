@@ -45,26 +45,38 @@
 //! - [`Track::Sequence`]（E4）：RGBA8 帧序列 + 源帧率，按场景时间取帧，
 //!   与 [`ImageTrack`] 的 Buffer 分支共用 blit 核心（`render::blit_rgba8`）。
 
+pub mod capabilities;
 pub mod combinators;
 pub mod easing;
+pub mod film;
+pub mod post;
 pub mod render;
 pub mod spec;
+pub mod timeline;
 
 pub use combinators::{
     expand_by_name, KenBurns, LowerThird, MorphBetween, MorphKind, SplitScreen, TitleCard,
 };
 pub use easing::EasingKind;
+pub use film::{ComposeGrid, Shot, Storyboard, Subtitle, TitleCardStyle};
+pub use prism_mathviz::param::{CameraEase, CameraMove};
 pub use prism_text::presets::CaptionStyle;
 pub use render::{
-    render_rgba_frames_each, render_short, render_short_avi, render_short_avi_faded,
+    build_text_font_set, render_rgba_frames_each, render_short, render_short_avi, render_short_avi_faded,
     render_short_concat, render_short_concat_avi, render_short_concat_faded_frames,
     render_short_concat_faded_frames_each, render_short_faded,
 };
 pub use spec::{
-    AccentLine, Background, Caption, ClipSpec, CounterText, DynPathTrack, FontKind, GeomFn,
-    ImageSource, ImageTrack, KineticText, MorphGeometry, PathTrack, SequenceTrack, ShapeKind,
-    ShapeTrack, StaticText, Track, Transition, TypewriterText, WipeDir,
+    AccentLine, Background, BlendMode, Caption, ClipSpec, CountLayout, CounterText, Direction,
+    DynPathTrack, FontKind, FormulaTrack, GeomFn, HistoryCardTrack, HistoryTemplate, ImageSource,
+    ImageTrack, KineticText, MaskShape, MathAtom, AtomState, MorphGeometry,
+    NodeGraphTrack, PathTrack, PostFxTrack, ProgressAxisTrack, SequenceTrack, ShapeKind,
+    ShapeTrack, StaticText, TableTrack, TextureBgTrack, TextureKind, TimeBound,
+    Track, Transition, TypewriterText, WipeDir, AnnotKind, AnnotTrack, CameraFxTrack,
+    AttachTarget, AttachTrack, DirectionalCard, MotionState, ProjectionTrack, CompositeTrack,
+    GradeTrack, MatchCutTrack,
 };
+pub use timeline::TimeRef;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,361 @@
+%% V3.3 类图（prism-engine 数学表达层 → 成片层增量）
+%% 只画 V3.3 新增 / 修改的类型；V3.2 既有类型按改动后形态登记。
+classDiagram
+    direction LR
+
+    class Font
+
+    %% ---------- 排版层（prism-text） ----------
+    class InkBox {
+        +f32 left
+        +f32 top
+        +f32 right
+        +f32 bottom
+        +width() f32
+        +height() f32
+        +center_x() f32
+        +ink_ascent() f32
+        +ink_descent() f32
+    }
+
+    class MetricsApi {
+        <<module metrics.rs>>
+        +ink_box(font, gid, px_size) Option
+    }
+
+    class LayoutFeatures {
+        +u8 bits
+        +ALIGN_COLUMNS$ u8
+        +AUTO_DELIMITERS$ u8
+        +UPRIGHT_OPERATORS$ u8
+        +STRETCHY_RADICALS$ u8
+        +MATH_SPACING$ u8
+        +INK_METRICS$ u8
+        +BIGOP_METRICS$ u8
+        +OPERATOR_SPACING$ u8
+        +all()$ LayoutFeatures
+        +all_v33()$ LayoutFeatures
+        +has(flag) bool
+    }
+
+    class MathParams {
+        +f32 font_size
+        +f32 script_scale
+        +f32 big_op_scale
+        +f32 limit_gap
+        +f32 thin_space
+        +LayoutFeatures features
+        +v32()$ MathParams
+        +v33()$ MathParams
+    }
+
+    class MathGlyph {
+        +char ch
+        +u16 gid
+        +f32 x
+        +f32 y
+        +f32 size
+        +f32 advance
+        +GlyphRole role
+        +Option ink
+    }
+
+    class MathLayout {
+        +Vec glyphs
+        +Vec rules
+        +f32 width
+        +f32 ascent
+        +f32 descent
+        +glyph_indices_of(ch) Vec
+        +place_on_baseline(dx, baseline_y) Vec
+    }
+
+    class MathSymbolsApi {
+        <<module math_symbols.rs>>
+        +fallback_gid(ch) Option
+        +outline_for_gid(gid) Option
+        +advance_for_gid(gid) Option
+        +build_outline(ch) Outline
+    }
+
+    class BigOpLayout {
+        <<layout_big_op>>
+        +axis_by_ink() f32
+        +limit_dy_by_ink() f32
+        +limit_dx_by_ink() f32
+    }
+
+    MetricsApi ..> InkBox : 构造
+    MathGlyph --> InkBox : ink
+    MathLayout --> MathGlyph : glyphs
+    MathParams --> LayoutFeatures : features
+    BigOpLayout ..> InkBox : 居中与间隙依据
+    BigOpLayout ..> MathSymbolsApi : 字形轮廓
+    LayoutFeatures ..> MathLayout : 三个新 bit 决定几何
+    MetricsApi ..> Font : 轮廓来源
+    MathSymbolsApi ..> Font : cmap 优先
+
+    %% ---------- 组件层（prism-mathviz） ----------
+    class TextSpec {
+        +f32 px
+        +f32x4 color
+        +HAlign align
+        +f32 letter_spacing
+    }
+    class HAlign {
+        <<enumeration>>
+        Left
+        Center
+        Right
+    }
+    class GlyphMemo {
+        -Font font
+        -BTreeMap map
+        +new(font) GlyphMemo
+        +get(gid, size) GlyphBitmap
+    }
+    class TextApi {
+        <<module components/text.rs>>
+        +text_width(font, s, px) f32
+        +draw_text(fbuf, memo, s, x, baseline_y, spec) f32
+    }
+    class TicksApi {
+        <<module components/ticks.rs>>
+        +nice_step(span, target) f64
+        +nice_ticks(lo, hi, target) TickTriple
+    }
+
+    class Axes {
+        +Viewport viewport
+        +AxisScale x_scale
+        +AxisScale y_scale
+        +usize ticks_x
+        +usize ticks_y
+        +bool tick_labels
+        +bool minor_ticks
+        +usize minor_per_major
+        +Option x_label
+        +Option y_label
+        +f32 label_px
+        +f32x4 label_color
+        +render_axes(fbuf)
+        +render_axes_with(fbuf, font, memo)
+    }
+
+    class ComplexPlane {
+        +Viewport viewport
+        +Option dot
+        +Option vector
+        +bool arg_arc
+        +Option critical_line_re
+        +Vec zeros
+        +bool unit_circle
+        +bool tick_labels
+        +bool axis_labels
+        +bool arg_label
+        +bool vector_head
+        +f32 label_px
+        +usize grid_divisions
+        +render_plane(fbuf)
+        +render_plane_with(fbuf, font, memo)
+        +render_with_context(fbuf, ctx, dot_id, font, memo)
+    }
+
+    class Table {
+        +tuple origin
+        +Vec col_w
+        +f32 row_h
+        +Vec rows
+        +f32x3 booktabs_rule
+        +Vec highlights
+        +f32 font_px
+        +usize header_rows
+        +f32 pad_x
+        +f32x4 text_color
+        +render_table(fbuf)
+        +render_table_with(fbuf, font, memo)
+    }
+
+    class Surface3D {
+        +View3D view
+        +GridSpec grid
+        +SurfaceFn surface
+        +Vec micro_elements
+        +RenderDim mode
+        +ShadeMode shade
+        +ColorMap color_map
+        +LightSpec light
+        +bool contour
+        +render_surface(fbuf, ctx, zbuf)
+    }
+
+    class ColorMap {
+        <<enumeration>>
+        Height
+        Phase
+        Mono
+    }
+    class ShadeMode {
+        <<enumeration>>
+        Wireframe
+        Filled
+        FilledWire
+    }
+    class LightSpec {
+        +tuple dir
+        +f32 ambient
+        +f32 diffuse
+    }
+
+    TextApi ..> GlyphMemo : 使用
+    TextApi ..> TextSpec : 使用
+    TicksApi ..> Axes : 提供刻度值
+    Axes ..> TextApi : 刻度数字与轴标签
+    ComplexPlane ..> TextApi : 刻度 Re Im 角度标注
+    ComplexPlane ..> TicksApi : 提供刻度值
+    Table ..> TextApi : 单元格文本
+    Surface3D ..> TextApi : 三轴刻度
+    Axes --> Viewport
+    ComplexPlane --> Viewport
+    Surface3D --> LightSpec
+    Surface3D --> ShadeMode
+    Surface3D --> ColorMap
+    GlyphMemo ..> Font : 只读
+
+    %% ---------- domain coloring ----------
+    class ColoringFunc {
+        <<enumeration>>
+        Zeta
+        Identity
+    }
+    class ColoringTable {
+        +usize cols
+        +usize rows
+        +tuple domain
+        +ColoringFunc func
+        +Vec rgba
+        +sample(re, im) Rgba
+    }
+    class DomainColoringApi {
+        <<module domain_coloring.rs>>
+        +build_table(domain, cols, rows, func) ColoringTable
+        +hsl_to_rgb(h, s, l) Rgb
+        +iso_modulate(m) f32
+    }
+    class ZetaFn {
+        <<module zeta.rs>>
+        +zeta(s) Complex64
+        +eta(s) Complex64
+    }
+
+    DomainColoringApi ..> ColoringTable : 构造
+    ColoringTable --> ColoringFunc
+    DomainColoringApi ..> ZetaFn : 全精度求值
+
+    %% ---------- 联动层 ----------
+    class ParamConsumer {
+        <<enumeration>>
+        ComplexPlaneDot
+        NumberHud
+        FormulaBadge
+        Surface3DDeform
+        Axes
+        Table
+        DomainColoring
+        FormulaSpot
+    }
+    class ParamTrack {
+        +f32 at
+        +f32 in_sec
+        +f32 out_sec
+        +Vec params
+        +Vec exprs
+        +Vec consumers
+        +CameraMove camera
+    }
+    class CameraMove {
+        <<enumeration>>
+        None
+        Zoom
+        Pan
+    }
+    class EvalContext {
+        +f64 time
+        +scalar(id) Option
+        +complex(id) Option
+        +get(id) Option
+    }
+
+    ParamTrack --> ParamConsumer : consumers
+    ParamTrack --> CameraMove : camera
+    ParamConsumer ..> ColoringTable : DomainColoring 消费
+    ParamConsumer ..> MathLayout : FormulaBadge 与 FormulaSpot
+    EvalContext ..> ParamConsumer : 同源只读
+
+    %% ---------- 成片层（prism-author） ----------
+    class Storyboard {
+        +String title
+        +Vec shots
+        +Vec transitions
+        +f32 trans_sec
+        +to_clips() Vec
+        +render() Vec
+        +render_frames_each(f)
+    }
+    class Shot {
+        +String id
+        +String chapter
+        +Option caption
+        +f32 duration
+        +Vec tracks
+        +Vec subtitles
+        +CameraMove camera
+        +ComposeGrid grid
+        +to_clip(title) ClipSpec
+    }
+    class Subtitle {
+        +f32 at
+        +f32 dur
+        +String text
+    }
+    class ComposeGrid {
+        +f32 safe_margin
+        +f32 title_y
+        +f32 body_top
+        +f32 body_bottom
+    }
+    class TitleCardStyle {
+        +f32 size
+        +f32x4 color
+        +f32 accent_w
+    }
+    class ClipSpec {
+        +u32 width
+        +u32 height
+        +u32 fps
+        +f32 duration
+        +Vec tracks
+    }
+    class Track {
+        <<enumeration>>
+        Kinetic
+        Static
+        Caption
+        Accent
+        Param
+        Path
+        Shape
+        Image
+        Counter
+    }
+
+    Storyboard --> Shot : shots
+    Storyboard ..> ClipSpec : to_clips
+    Shot --> Subtitle : subtitles
+    Shot --> ComposeGrid : grid
+    Shot --> CameraMove : camera
+    Shot --> Track : tracks
+    Shot ..> ClipSpec : to_clip
+    Shot ..> TitleCardStyle : 标题样式
+    ClipSpec --> Track : tracks
+    Track --> ParamTrack : Param

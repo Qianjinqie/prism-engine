@@ -14,16 +14,23 @@ use prism_raster::fill_path;
 use prism_raster::geom::{Point, Transform};
 use prism_raster::path::PathBuilder;
 use prism_raster::scanline::FillRule;
-use prism_text::cache::GlyphCache;
-use prism_text::layout::{layout_text, Align, TextParams};
-use prism_text::presets::render_caption;
-use prism_text::raster::{blit_glyph, draw_glyphs, render_glyph};
+use prism_text::layout::{Align, TextParams};
+use prism_text::presets::render_caption_with_fontset;
+use prism_text::raster::blit_glyph;
+use prism_text::text_fallback::{
+    draw_resolved_glyphs, layout_text_with_fontset, FontSetCache,
+};
 use prism_text::ttf::Font;
 use prism_text::{font_bold, font_regular};
 use prism_text::math_ast::MathExpr;
-use prism_text::math_layout::{layout_math_with_features, MathParams, MathLayout};
+use prism_text::math_fonts::{
+    discover_font_set, discover_user_fonts, embedded_only_set, FALLBACK_LABEL, MathFonts,
+};
+use prism_text::math_layout::{layout_math_in_fonts, MathLayout, MathParams};
+use prism_text::{FontSet, FONT_BOLD, FONT_MATH_FALLBACK, FONT_REGULAR};
 
 // V3.2 · P0-d：参数联动求值内核 + 数学组件（同源 &EvalContext）。
+use prism_mathviz::components::text::GlyphMemo;
 use prism_mathviz::eval::{eval_all, EvalContext, ParamValue};
 use prism_mathviz::param::{ParamConsumer, ParamTrack, FormulaSource};
 
@@ -32,6 +39,9 @@ use crate::spec::{
     Background, ClipSpec, CounterText, DynPathTrack, FontKind, ImageSource, MorphSpec, PathTrack,
     SequenceTrack, ShapeKind, Track, Transition, WipeDir,
 };
+// V3.4：表达层能力（G/N 系列）与帧末效果链（F1/F6/F7/G5）。
+use crate::capabilities;
+use crate::post::apply_frame_fx;
 
 // v1.5-C（ADR-18）：转场混合下沉 core 走**整数路径**——u8 域混合器 `mix_u8`、
 // 整数 Wipe 权重（分界行程扩展）、整数 Dissolve hash、整数 Push 推进量。
@@ -274,6 +284,87 @@ fn paint_background(
 
 // ---- 新增背景预设 ----
 
+/// 近纯黑预设：极微垂直渐变 + 极弱中性冷白辉光 + 暗角 + 缓慢波动。
+///
+/// **刻意不复用** [`paint_background`]：那条路径的冷青 `GLOW` 会把背景染蓝，
+/// 产生"蓝色科技 PPT"的塑料感。本画家无彩色辉光、无扫描线，只保留：
+/// - 极微垂直渐变（#020203 → #040406），避免 8-bit 纯黑的 banding；
+/// - 中性冷白辉光 `[0.004,0.005,0.007]`，衰减比原版更陡（`1 - d2*5.0`）；
+/// - 暗角强度沿用 0.55（聚焦中心，不产生塑料感）；
+/// - 缓慢波动降到 ±1.5%（原 3%），避免纯色死板。
+fn paint_deep_black(fbuf: &mut Fbuf16F, t: f32, fbm: &Fbm, seed: u64) {
+    const TOP: [f32; 3] = [0.008, 0.009, 0.012]; // ≈ #020203
+    const BOTTOM: [f32; 3] = [0.016, 0.018, 0.024]; // ≈ #040406
+    const GLOW_NEUTRAL: [f32; 3] = [0.004, 0.005, 0.007]; // 极弱中性冷白
+
+    let w = fbuf.width as f32;
+    let h = fbuf.height as f32;
+
+    // 低分辨率噪声网格（与原版同款双线性上采样，绝无高频噪点）。
+    let gw: u32 = 56;
+    let gh: u32 = 32;
+    let mut grid = vec![0.0f32; (gw * gh) as usize];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let nx = gx as f32 / gw as f32 * 2.2;
+            let ny = gy as f32 / gh as f32 * 1.3;
+            let v = fbm.simplex2(seed, nx + t * 0.05, ny - t * 0.035);
+            grid[(gy * gw + gx) as usize] = v;
+        }
+    }
+
+    // 缓慢呼吸（±1.5%，中性振幅，不引入色彩偏移）。
+    let breath = 1.0 + 0.015 * (t * (std::f32::consts::TAU / 5.0)).sin();
+    let glow_cx = 0.5;
+    let glow_cy = 0.40;
+
+    for y in 0..fbuf.height {
+        let vy = y as f32 / (h - 1.0);
+        for x in 0..fbuf.width {
+            let vx = x as f32 / (w - 1.0);
+
+            // 1) 极微垂直渐变。
+            let mut col = lerp3(TOP, BOTTOM, smooth(vy));
+
+            // 2) 极弱中性冷白辉光（衰减更陡；宁少勿多）。
+            let dx = vx - glow_cx;
+            let dy = vy - glow_cy;
+            let d2 = dx * dx + dy * dy;
+            let mut g = 1.0 - d2 * 5.0;
+            if g < 0.0 {
+                g = 0.0;
+            }
+            g *= g;
+            col[0] += g * GLOW_NEUTRAL[0];
+            col[1] += g * GLOW_NEUTRAL[1];
+            col[2] += g * GLOW_NEUTRAL[2];
+
+            // 3) 极低对比缓慢波动（±1.5%，原版 3%）。
+            let n = sample_grid(&grid, gw, gh, vx, vy);
+            let modulation = 1.0 + 0.015 * n;
+
+            // 4) 暗角（沿用原强度 0.55）。
+            let cx = vx - 0.5;
+            let cy = vy - 0.5;
+            let rad = (cx * cx + cy * cy).sqrt();
+            let vig = 1.0 - smooth((rad - 0.45) / 0.55).max(0.0) * 0.55;
+
+            // 5) 合成。
+            let k = modulation * breath * vig;
+            fbuf.set(
+                x,
+                y,
+                [
+                    (col[0] * k).clamp(0.0, 1.0),
+                    (col[1] * k).clamp(0.0, 1.0),
+                    (col[2] * k).clamp(0.0, 1.0),
+                    1.0,
+                ],
+            );
+        }
+    }
+}
+
 /// 低频噪声网格双线性上采样（网格由调用方预计算）。
 ///
 /// 与 [`paint_background`] 第 3 步的采样公式完全一致——极低频、
@@ -502,16 +593,35 @@ fn paint_bg(fbuf: &mut Fbuf16F, t: f32, fbm: &Fbm, seed: u64, bg: &Background) {
         Background::Gradient { top, bottom } => paint_background(fbuf, t, fbm, seed, *top, *bottom),
         Background::Aurora => paint_aurora(fbuf, t, fbm, seed),
         Background::Scanline => paint_scanline(fbuf, t, fbm, seed),
+        Background::DeepBlack => paint_deep_black(fbuf, t, fbm, seed),
     }
 }
 
 // ---- 文字轨道 ----
+
+/// 构造普通文本的字体回退链。
+///
+/// 正体字体固定排在槽 0：这样 V3.1.2/V3.2 已覆盖字符的 gid / hmtx / upem
+/// 完全不变（golden 零改动）；用户字体只补正体字体缺的字，内置数学兜底
+/// 再补 ζ/θ/∑ 等数学符号，末端保留程序化符号表。
+pub fn build_text_font_set(label: &str, base_bytes: &'static [u8]) -> FontSet {
+    let mut set = FontSet::new();
+    set.push_bytes(label, base_bytes.to_vec())
+        .expect("内嵌正体字体须可装载");
+    for path in discover_user_fonts().files {
+        let _ = set.push_file(path.to_string_lossy().as_ref());
+    }
+    set.push_bytes(FALLBACK_LABEL, FONT_MATH_FALLBACK.to_vec())
+        .expect("内置数学兜底字体须可装载");
+    set
+}
 
 /// 逐字 kinetic 入场（复用 `prism-text` 的 `layout_text` / `blit_glyph` /
 /// `GlyphCache`；相对 `presets::render_kinetic` 多了基线定位偏移与全局淡入
 /// 信封，使之可自由摆放到任意 `y`）。
 fn draw_kinetic(
     fbuf: &mut Fbuf16F,
+    fontset: &FontSet,
     font: &Font,
     text: &str,
     size: f32,
@@ -525,7 +635,7 @@ fn draw_kinetic(
     easing: EasingKind,
     tl: f32,
     env: f32,
-    cache: &mut GlyphCache,
+    cache: &mut FontSetCache,
 ) {
     if text.is_empty() || env <= 0.0 {
         return;
@@ -536,15 +646,16 @@ fn draw_kinetic(
         align: Align::Center,
         ..TextParams::default()
     };
-    let layout = layout_text(font, text, &params);
-    if layout.glyphs.is_empty() {
+    let out = layout_text_with_fontset(fontset, font, text, &params)
+        .expect("Kinetic 文本须被字体回退链覆盖");
+    if out.layout.glyphs.is_empty() {
         return;
     }
     let scale = size / font.units_per_em() as f32;
     let asc = font.ascender() as f32 * scale;
-    let shift_x = center_x - layout.width * 0.5;
+    let shift_x = center_x - out.layout.width * 0.5;
     let shift_y = baseline_y - asc;
-    for (i, g) in layout.glyphs.iter().enumerate() {
+    for (i, g) in out.layout.glyphs.iter().enumerate() {
         let local = (tl - (i as f32) * stagger) / per_char;
         let u = local.clamp(0.0, 1.0);
         let e = easing.apply(u);
@@ -552,7 +663,8 @@ fn draw_kinetic(
             continue; // 未入场字符不产出像素
         }
         let s = size * (scale_from + (1.0 - scale_from) * e);
-        let bmp = cache.get_or_render(font, g.gid, s, 0);
+        let rg = &out.resolved_by_char[g.index];
+        let bmp = cache.get_or_render(fontset, rg, s, 0).expect("来源字体须可渲染");
         let dy = rise_px * (1.0 - e);
         let col = [color[0], color[1], color[2], color[3] * e * env];
         blit_glyph(fbuf, bmp, g.x + shift_x, g.y + shift_y + dy, col);
@@ -560,8 +672,9 @@ fn draw_kinetic(
 }
 
 /// 静态居中文字（带字距），用于题头等小标签。
-fn draw_static(
+pub(crate) fn draw_static(
     fbuf: &mut Fbuf16F,
+    fontset: &FontSet,
     font: &Font,
     text: &str,
     size: f32,
@@ -569,7 +682,7 @@ fn draw_static(
     center_x: f32,
     baseline_y: f32,
     letter_spacing: f32,
-    cache: &mut GlyphCache,
+    cache: &mut FontSetCache,
 ) {
     if text.is_empty() {
         return;
@@ -581,15 +694,27 @@ fn draw_static(
         align: Align::Center,
         ..TextParams::default()
     };
-    let layout = layout_text(font, text, &params);
-    if layout.glyphs.is_empty() {
+    let out = layout_text_with_fontset(fontset, font, text, &params)
+        .expect("Static 文本须被字体回退链覆盖");
+    if out.layout.glyphs.is_empty() {
         return;
     }
     let scale = size / font.units_per_em() as f32;
     let asc = font.ascender() as f32 * scale;
-    let shift_x = center_x - layout.width * 0.5;
+    let shift_x = center_x - out.layout.width * 0.5;
     let shift_y = baseline_y - asc;
-    draw_glyphs(fbuf, font, &layout.glyphs, size, color, shift_x, shift_y, cache);
+    draw_resolved_glyphs(
+        fbuf,
+        fontset,
+        cache,
+        &out.layout.glyphs,
+        &out.resolved_by_char,
+        size,
+        color,
+        shift_x,
+        shift_y,
+    )
+    .expect("来源字体须可渲染");
 }
 
 /// 打字机轨道：逐字显示 + 可选闪烁光标。
@@ -605,6 +730,7 @@ fn draw_static(
 /// `tl` = `t - at`（驱动逐字进度），`t_sec` = 帧绝对时间（驱动光标闪烁相位）。
 fn draw_typewriter(
     fbuf: &mut Fbuf16F,
+    fontset: &FontSet,
     font: &Font,
     text: &str,
     size: f32,
@@ -618,7 +744,7 @@ fn draw_typewriter(
     tl: f32,
     t_sec: f32,
     env: f32,
-    cache: &mut GlyphCache,
+    cache: &mut FontSetCache,
 ) {
     if text.is_empty() || env <= 0.0 {
         return;
@@ -630,28 +756,40 @@ fn draw_typewriter(
         align: Align::Center,
         ..TextParams::default()
     };
-    let layout = layout_text(font, text, &params);
-    if layout.glyphs.is_empty() {
+    let out = layout_text_with_fontset(fontset, font, text, &params)
+        .expect("Typewriter 文本须被字体回退链覆盖");
+    if out.layout.glyphs.is_empty() {
         return;
     }
 
     // 可见字符数（cps <= 0 → 立即全文；防御性 clamp 掉负值与 NaN 之前的越界）。
     let n = if cps <= 0.0 {
-        layout.glyphs.len()
+        out.layout.glyphs.len()
     } else {
-        (tl * cps).floor().clamp(0.0, layout.glyphs.len() as f32) as usize
+        (tl * cps).floor().clamp(0.0, out.layout.glyphs.len() as f32) as usize
     };
 
     let scale = size / font.units_per_em() as f32;
     let asc = font.ascender() as f32 * scale;
     let desc = -(font.descender() as f32) * scale; // descender 为负 → 取正
-    let shift_x = center_x - layout.width * 0.5;
+    let shift_x = center_x - out.layout.width * 0.5;
     let shift_y = baseline_y - asc;
 
     // 已"打出来"的字形（颜色 alpha 已含淡入淡出信封）。
     let mut col = color;
     col[3] *= env;
-    draw_glyphs(fbuf, font, &layout.glyphs[..n], size, col, shift_x, shift_y, cache);
+    draw_resolved_glyphs(
+        fbuf,
+        fontset,
+        cache,
+        &out.layout.glyphs[..n],
+        &out.resolved_by_char,
+        size,
+        col,
+        shift_x,
+        shift_y,
+    )
+    .expect("来源字体须可渲染");
 
     if !cursor {
         return;
@@ -669,7 +807,7 @@ fn draw_typewriter(
     let cur_x = if n == 0 {
         shift_x
     } else {
-        let last = &layout.glyphs[n - 1];
+        let last = &out.layout.glyphs[n - 1];
         shift_x + last.x + last.advance
     };
     fill_rect(fbuf, cur_x, shift_y, size * 0.06, asc + desc, col);
@@ -677,7 +815,7 @@ fn draw_typewriter(
 
 /// 实心矩形填充：复用引擎矢量填充管线（`prism-raster::fill_path`），
 /// 不手写像素循环。
-fn fill_rect(fbuf: &mut Fbuf16F, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+pub(crate) fn fill_rect(fbuf: &mut Fbuf16F, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -696,7 +834,7 @@ fn fill_rect(fbuf: &mut Fbuf16F, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]
 ///
 /// `alpha` 为全局不透明度（已含淡入淡出信封）；逐像素源色与之相乘后按
 /// 直通 alpha src-over 合成。`(x, y)` 为左上角（已含位移偏移）。
-fn draw_image(fbuf: &mut Fbuf16F, src: &ImageSource, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+pub(crate) fn draw_image(fbuf: &mut Fbuf16F, src: &ImageSource, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     if alpha <= 0.0 {
         return;
     }
@@ -910,7 +1048,7 @@ fn polyline_valid(pts: &[[f32; 2]]) -> bool {
 ///
 /// 调用方须先通过 [`polyline_valid`] 校验（本函数不再校验）。
 /// 确定性：全部输入为 (pts, col, t, at) 的纯函数，无隐藏状态。
-fn paint_polyline(
+pub(crate) fn paint_polyline(
     fbuf: &mut Fbuf16F,
     pts: &[[f32; 2]],
     col: [f32; 4],
@@ -1000,7 +1138,7 @@ fn paint_polyline(
 /// - 颜色 alpha 已由调用方乘以全局淡入淡出信封 `env`。
 ///
 /// 确定性：全部输入为 (points, t, env) 的纯函数，无隐藏状态。
-fn draw_path_track(fbuf: &mut Fbuf16F, p: &PathTrack, t: f32, env: f32) {
+pub(crate) fn draw_path_track(fbuf: &mut Fbuf16F, p: &PathTrack, t: f32, env: f32) {
     if env <= 0.0 {
         return;
     }
@@ -1168,22 +1306,54 @@ pub(crate) fn counter_text(c: &CounterText, t: f32) -> String {
 // V3.2 · P0-d：参数联动四消费者（全部只读同一个 &EvalContext，同源）
 // ---------------------------------------------------------------------------
 
-/// 把 `MathLayout` 字形画到帧缓冲（公式标注消费者用）。
+/// 把 `MathLayout` 字形画到帧缓冲（公式标注 / 公式高亮消费者用）。
 ///
-/// 走 `place_on_baseline`（数学 y 向上 → 设备 y 向下翻转）+ `render_glyph`
-/// + `blit_glyph`，复用 prism-text 确定性光栅；零新字体风险。
+/// V3.3 字体系统：**按每个字形的来源 `source` 从对应字体取轮廓 / hmtx**
+/// （装了用户 LM Math 时 Σ/∫/∏/ζ/η 走用户字体，像素随之变化；未装走内置兜底）。
+/// 高亮 `highlight: Option<&[usize]>` + `pulse: f32`（T04 · FormulaSpot）：命中字形
+/// 颜色乘 `1 + pulse`，并在其墨迹盒后画 alpha 0.18 的圆角衬底。
 fn draw_math_layout(
     fbuf: &mut Fbuf16F,
-    font: &Font,
+    fonts: &MathFonts,
     layout: &MathLayout,
     x: f32,
     baseline_y: f32,
     color: [f32; 4],
+    highlight: Option<&[usize]>,
+    pulse: f32,
 ) {
-    // 直接遍历 MathLayout.glyphs（含 size），逐字光栅合成。
-    for g in &layout.glyphs {
-        let bmp = render_glyph(font, g.gid, g.size);
-        blit_glyph(fbuf, &bmp, x + g.x, baseline_y - g.y, color);
+    // 先把高亮衬底画在字形下方（alpha 0.18；同帧差异 ⊆ 目标字形墨迹盒 +2px）。
+    if let Some(idxs) = highlight {
+        for &i in idxs {
+            if i >= layout.glyphs.len() {
+                continue;
+            }
+            let g = &layout.glyphs[i];
+            if let Some(ink) = fonts.ink_box(&g.source, g.size) {
+                let pad = 2.0f32;
+                let px: f32 = x + g.x + ink.left - pad;
+                let py: f32 = baseline_y - g.y + ink.top - pad;
+                let pw: f32 = ink.width() + 2.0 * pad;
+                let ph: f32 = ink.height() + 2.0 * pad;
+                // 半透明衬底：直接叠加低强度色块（确定性，无随机）。
+                let bg = [color[0], color[1], color[2], 0.18 * color[3]];
+                fill_rect(fbuf, px, py, pw, ph, bg);
+            }
+        }
+    }
+    // 逐字光栅合成（按来源字体取轮廓）。
+    for (i, g) in layout.glyphs.iter().enumerate() {
+        let bmp = fonts.render(&g.source, g.size);
+        let mut col = color;
+        if let Some(idxs) = highlight {
+            if idxs.contains(&i) {
+                let k = (1.0 + pulse).max(0.0);
+                col[0] = (col[0] * k).min(1.0);
+                col[1] = (col[1] * k).min(1.0);
+                col[2] = (col[2] * k).min(1.0);
+            }
+        }
+        blit_glyph(fbuf, &bmp, x + g.x, baseline_y - g.y, col);
     }
     // 规则线（分数线 / 根号横线）必须一并画，复杂公式才完整可见。
     for r in &layout.rules {
@@ -1198,6 +1368,107 @@ fn draw_math_layout(
     }
 }
 
+/// domain coloring 表缓存键（V3.3 · T03）。
+///
+/// 键是 `(cols, rows, func, domain)`；`f64` 用 `to_bits()` 参与比较（域值恒有限，
+/// 位模式与 `Eq` 一致，且能进 `BTreeMap`）。同一键在一次成片里只会构建一次
+/// `zeta()` 表 —— 这是 §5.2.2「推拉不重算」的落点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ColoringKey {
+    cols: usize,
+    rows: usize,
+    func: u8,
+    domain: [u64; 4],
+}
+
+/// 一次渲染内的色表缓存（帧循环内的局部对象，不是全局静态）。
+#[derive(Debug, Default)]
+struct ColoringCache {
+    map: std::collections::BTreeMap<ColoringKey, prism_mathviz::domain_coloring::ColoringTable>,
+}
+
+impl ColoringCache {
+    /// 取（必要时构建）色表。返回引用供本帧采样。
+    fn get(
+        &mut self,
+        domain: (f64, f64, f64, f64),
+        cols: usize,
+        rows: usize,
+        func: prism_mathviz::domain_coloring::ColoringFunc,
+    ) -> &prism_mathviz::domain_coloring::ColoringTable {
+        use prism_mathviz::domain_coloring::ColoringFunc;
+        let key = ColoringKey {
+            cols,
+            rows,
+            func: match func {
+                ColoringFunc::Zeta => 0,
+                ColoringFunc::Identity => 1,
+            },
+            domain: [
+                domain.0.to_bits(),
+                domain.1.to_bits(),
+                domain.2.to_bits(),
+                domain.3.to_bits(),
+            ],
+        };
+        if !self.map.contains_key(&key) {
+            let t = prism_mathviz::domain_coloring::ColoringTable::build(domain, cols, rows, func);
+            self.map.insert(key, t);
+        }
+        self.map.get(&key).expect("刚插入的键")
+    }
+}
+
+/// 把相机曲线作用到视口的数学域上（V3.3 · T04 · §6.2；纯函数，无状态）。
+///
+/// `u ∈ [0,1]` 是镜头内归一化时间（调用方 `(t - shot.at) / camera_dur`）。
+/// **幂等**：`CameraMove::None` 与 `Zoom{from=to=1.0}` 时 Viewport 逐位不变
+/// （浮点乘法恒等：`cx + (x−cx)·1.0` 在 IEEE 下往返精确，且用 `from==to`
+/// 短路确保零浮点运算）。
+pub fn apply_camera(vp: &mut prism_mathviz::Viewport, cam: &prism_mathviz::param::CameraMove, u: f32) {
+    use prism_mathviz::param::CameraMove;
+    // V3.4 · F2：镜头缓动正式走 `prism-anim::easing`（CameraEase 四种一一映射），
+    // 取代 mathviz 自己的内联实现；映射是纯函数，`Linear` 逐位恒等。
+    fn apply_ease(ease: prism_mathviz::param::CameraEase, u: f32) -> f32 {
+        use prism_mathviz::param::CameraEase;
+        use prism_anim::easing as anim;
+        match ease {
+            CameraEase::Linear => anim::linear(u),
+            CameraEase::QuadIn => anim::quad_in(u),
+            CameraEase::QuadOut => anim::quad_out(u),
+            CameraEase::CubicInOut => anim::cubic_in_out(u),
+        }
+    }
+    match cam {
+        CameraMove::None => {}
+        CameraMove::Zoom { from, to, ease } => {
+            // 端点恒等短路：from==to==1.0 时零运算，保证逐位不变。
+            if *from == 1.0 && *to == 1.0 {
+                return;
+            }
+            let k = lerp(*from, *to, apply_ease(*ease, u)) as f64;
+            let cx = (vp.x_min + vp.x_max) * 0.5;
+            let cy = (vp.y_min + vp.y_max) * 0.5;
+            vp.x_min = cx + (vp.x_min - cx) * k;
+            vp.x_max = cx + (vp.x_max - cx) * k;
+            vp.y_min = cy + (vp.y_min - cy) * k;
+            vp.y_max = cy + (vp.y_max - cy) * k;
+        }
+        CameraMove::Pan { from, to, ease } => {
+            if from.0 == to.0 && from.1 == to.1 {
+                return;
+            }
+            let a = apply_ease(*ease, u) as f64;
+            let dx = (to.0 - from.0) * a;
+            let dy = (to.1 - from.1) * a;
+            vp.x_min += dx;
+            vp.x_max += dx;
+            vp.y_min += dy;
+            vp.y_max += dy;
+        }
+    }
+}
+
 /// 多消费者分发（V3.2 · P0-d/P0-e 时序图 §4）：
 /// 所有消费者只读同一个 `&EvalContext`，并且直接调用 `prism-mathviz` 的组件
 /// 绘制完整视觉表达——不再画波浪线 / 小圆点等替代版。
@@ -1207,7 +1478,11 @@ fn draw_param_consumers(
     ctx: &EvalContext,
     env: f32,
     font: &Font,
-    cache: &mut GlyphCache,
+    text_fontset: &FontSet,
+    fonts: &MathFonts,
+    text_cache: &mut FontSetCache,
+    memo: &mut GlyphMemo,
+    tables: &mut ColoringCache,
 ) {
     use prism_mathviz::components::{
         Axes, AxisScale, ComplexPlane, GridSpec, MicroElement, NumAlign, RenderDim, Surface3D,
@@ -1225,27 +1500,36 @@ fn draw_param_consumers(
     };
     let mut zbuf: ZBuffer = ZBuffer::new();
 
+    // V3.3 · T04：镜头内归一化时间（纯函数；每帧一次）。各视口消费者统一应用，
+    // 一个 CameraMove 驱动全镜头所有图形（构图统一，不会各动各的）。
+    let camera_u: f32 = ((ctx.time as f32 - pt.at) / pt.camera_dur.max(1e-6))
+        .max(0.0)
+        .min(1.0);
+
     for c in &pt.consumers {
         match c {
             ParamConsumer::ComplexPlaneDot { id, viewport } => {
                 if ctx.complex(*id).is_none() {
                     continue;
                 }
-                let vp = prism_mathviz::Viewport::new(
+                let mut vp = prism_mathviz::Viewport::new(
                     viewport.0, viewport.1, viewport.2, viewport.3,
                     viewport.4, viewport.5, viewport.6, viewport.7,
                 );
-                // 完整复平面：8×8 网格、Re/Im 轴、临界线、零点、向量、幅角弧、动点。
+                apply_camera(&mut vp, &pt.camera, camera_u);
+                // 完整复平面（V3.3）：网格 + Re/Im 轴 + 临界线 + 零点 + 向量 +
+                // 三角箭头 + 幅角弧与角度标注 + 刻度数字 + Re/Im 轴标签 + 动点。
                 let mut plane = ComplexPlane::new(vp)
                     .with_critical_line(0.5)
-                    .with_dot((0.0, 0.0));
+                    .with_dot((0.0, 0.0))
+                    .with_unit_circle();
                 plane.arg_arc = true;
                 plane.zeros = vec![
                     (0.5, 14.1347251417),
                     (0.5, 21.0220396388),
                     (0.5, 25.0108575801),
                 ];
-                plane.render_with_context(fbuf, ctx, *id);
+                plane.render_with_context_with_font(fbuf, ctx, *id, memo);
             }
             ParamConsumer::NumberHud { id, prefix, decimals, x, y, size, color } => {
                 if let Some(v) = scalar_value(*id) {
@@ -1255,7 +1539,7 @@ fn draw_param_consumers(
                     let mut col = *color;
                     col[3] *= env;
                     let text = format!("{}{:.*}", prefix, *decimals as usize, v);
-                    draw_static(fbuf, font, &text, *size, col, *x, *y, 0.0, cache);
+                    draw_static(fbuf, text_fontset, font, &text, *size, col, *x, *y, 0.0, text_cache);
                 }
             }
             ParamConsumer::FormulaBadge { source, x, y, size, color } => {
@@ -1268,11 +1552,49 @@ fn draw_param_consumers(
                 };
                 if let Some(src) = formula {
                     if let Ok(expr) = MathExpr::parse(&src) {
-                        let params = MathParams { font_size: *size, ..MathParams::v32() };
-                        let layout = layout_math_with_features(font, &expr, &params);
+                        // V3.3 显式 opt-in：所有公式标注走八 bit 全开档
+                        // （墨迹限位 / 墨迹间隙 / 算子真实 advance）。
+                        let params = MathParams { font_size: *size, ..MathParams::v33() };
+                        let layout = layout_math_in_fonts(fonts, &expr, &params);
                         let mut col = *color;
                         col[3] *= env;
-                        draw_math_layout(fbuf, font, &layout, *x, *y, col);
+                        draw_math_layout(fbuf, fonts, &layout, *x, *y, col, None, 0.0);
+                    }
+                }
+            }
+            ParamConsumer::FormulaSpot {
+                source, x, y, size, color, ch, nth, amp, hz,
+            } => {
+                let formula: Option<String> = match source {
+                    FormulaSource::Literal(s) => Some(s.clone()),
+                    FormulaSource::FromParam(id) => match ctx.get(*id) {
+                        Some(ParamValue::Formula(s)) => Some(s.clone()),
+                        _ => None,
+                    },
+                };
+                if let Some(src) = formula {
+                    if let Ok(expr) = MathExpr::parse(&src) {
+                        let params = MathParams { font_size: *size, ..MathParams::v33() };
+                        let layout = layout_math_in_fonts(fonts, &expr, &params);
+                        let idxs = layout.glyph_indices_of(*ch);
+                        let highlight: Option<[usize; 1]> = idxs
+                            .get(*nth)
+                            .copied()
+                            .map(|i| [i]);
+                        // 1 Hz 脉冲：0.5 + 0.5·cos(2π·hz·t)（纯函数 of ctx.time）。
+                        let pulse: f32 = if *amp == 0.0 {
+                            0.0
+                        } else {
+                            let phase = core::f64::consts::TAU * (*hz as f64) * ctx.time;
+                            (*amp as f64) * (0.5 + 0.5 * phase.cos()) as f64
+                        } as f32;
+                        let mut col = *color;
+                        col[3] *= env;
+                        draw_math_layout(
+                            fbuf, fonts, &layout, *x, *y, col,
+                            highlight.as_ref().map(|a| a.as_slice()),
+                            pulse,
+                        );
                     }
                 }
             }
@@ -1282,23 +1604,30 @@ fn draw_param_consumers(
                     _ => continue,
                 };
                 let (rx, ry, rw, rh) = *rect;
-                let vp = prism_mathviz::Viewport::new(
+                let mut vp = prism_mathviz::Viewport::new(
                     rx, ry, rw, rh, 0.0, 0.0, 0.0, 0.0,
                 );
+                apply_camera(&mut vp, &pt.camera, camera_u);
                 let (micro_color, micro_width, micro_v) = match which {
                     prism_mathviz::param::DeformKind::Amplitude => (COLOR_FILL, 0.08, 0.50),
                     prism_mathviz::param::DeformKind::Frequency => (COLOR_PURPLE, 0.11, 0.35),
                     prism_mathviz::param::DeformKind::Phase => (COLOR_CYAN, 0.14, 0.65),
                 };
+                // V3.3 · T03：面填充 + 相位色图 + Lambert 明暗（默认 `FilledWire`）。
+                // 网格从 12×8 提到 34×26：12×8 时四边形面积过大，色带与明暗
+                // 全是方块台阶（抽帧一眼看出是低模）；34×26 在 500×320 视口下
+                // 每格 ~15 px，曲面看起来是连续的。
                 let surface = Surface3D::new(
                     default_view(vp),
-                    GridSpec { nu: 12, nv: 8, color: COLOR_GOLD },
+                    GridSpec { nu: 34, nv: 26, color: COLOR_GOLD },
                     SurfaceFn {
-                        samples_u: 12,
-                        samples_v: 8,
+                        samples_u: 34,
+                        samples_v: 26,
                         f: prism_mathviz::components::surface3d::demo_surface,
                     },
                 )
+                .with_shade(prism_mathviz::components::surface3d::ShadeMode::FilledWire)
+                .with_color_map(prism_mathviz::components::surface3d::ColorMap::Height)
                 .with_micro(MicroElement {
                     u: (0.20 + s * 0.03).rem_euclid(1.0),
                     v: micro_v,
@@ -1308,16 +1637,47 @@ fn draw_param_consumers(
                 .with_mode(RenderDim::Perspective3D);
                 surface.render_surface(fbuf, ctx, &mut zbuf);
             }
+            ParamConsumer::DomainColoring {
+                rect,
+                domain,
+                cols,
+                rows,
+                func,
+                zoom_from,
+                zoom_to,
+                window,
+                frame,
+                dim,
+            } => {
+                // 推拉：时间窗内从 zoom_from 线性到 zoom_to（纯函数，无状态）。
+                let (t0, t1) = *window;
+                let span: f32 = (t1 - t0).max(1e-6);
+                let u: f32 = ((ctx.time as f32 - t0) / span).max(0.0).min(1.0);
+                let zoom: f64 = *zoom_from + (*zoom_to - *zoom_from) * u as f64;
+                let table = tables.get(*domain, *cols, *rows, *func);
+                prism_mathviz::domain_coloring::render_table(fbuf, table, *rect, zoom, *dim);
+                if *frame {
+                    let (rx, ry, rw, rh) = *rect;
+                    prism_mathviz::domain_coloring::stroke_frame(
+                        fbuf,
+                        (rx, ry, rw, rh),
+                        [0.42, 0.62, 0.92, 0.45 * env],
+                    );
+                }
+            }
             ParamConsumer::Axes { id, rect } => {
                 let s: f64 = match scalar_value(*id) {
                     Some(v) if v.is_finite() => v,
                     _ => continue,
                 };
                 let (rx, ry, rw, rh) = *rect;
-                let vp = prism_mathviz::Viewport::new(rx, ry, rw, rh, 0.0, 10.0, 0.0, 10.0);
+                let mut vp = prism_mathviz::Viewport::new(rx, ry, rw, rh, 0.0, 10.0, 0.0, 10.0);
+                apply_camera(&mut vp, &pt.camera, camera_u);
                 let axes = Axes::new(vp, AxisScale::Linear, AxisScale::Linear)
-                    .with_marker(s.rem_euclid(10.0));
-                axes.render_axes(fbuf);
+                    .with_marker(s.rem_euclid(10.0))
+                    .with_x_label("s", 4.0)
+                    .with_y_label("部分积", 6.0);
+                axes.render_axes_with_font(fbuf, memo);
             }
             ParamConsumer::Table { id, origin, col_w, row_h } => {
                 if col_w.len() < 3 {
@@ -1330,29 +1690,48 @@ fn draw_param_consumers(
                 let anchor: f32 = origin.0
                     + col_w.iter().take(col_w.len() - 1).sum::<f32>()
                     + col_w[col_w.len() - 1] * 0.55;
-                let zabs: f64 = ctx.scalar(prism_mathviz::param::PARAM_ZETA_ABS).unwrap_or(s);
                 let idx: usize = (s.round() as usize) % 3;
                 let num = |value: f64| TableCell::Number {
                     value,
                     decimals: 3,
                     align: NumAlign { decimal_point_x: anchor },
                 };
-                let rows = vec![
-                    vec![TableCell::Text("param".into()), TableCell::Text("s".into()), num(s)],
-                    vec![TableCell::Text("zeta".into()), TableCell::Text("abs".into()), num(zabs)],
-                    vec![
-                        TableCell::Text("mode".into()),
-                        TableCell::Text("k".into()),
+                // 素数 → p^{−s} → 部分积（欧拉乘积的三列叙事）。
+                let primes: [f64; 5] = [2.0, 3.0, 5.0, 7.0, 11.0];
+                let mut rows: Vec<Vec<TableCell>> = Vec::new();
+                rows.push(vec![
+                    TableCell::Text("素数".into()),
+                    TableCell::Text("p 的幂".into()),
+                    TableCell::Text("部分积".into()),
+                ]);
+                let p_s: f64 = s.max(0.2);
+                let mut partial: f64 = 1.0;
+                for (i, &p) in primes.iter().enumerate() {
+                    // p^{−s}：走 mathviz 的 det_* 幂（禁平台数学库，G2）。
+                    let term: f64 =
+                        prism_mathviz::Complex64::neg_pow_real(p, prism_mathviz::Complex64::new(p_s, 0.0)).re;
+                    partial *= 1.0 / (1.0 - term);
+                    rows.push(vec![
                         TableCell::Number {
-                            value: idx as f64,
+                            value: p,
                             decimals: 0,
-                            align: NumAlign { decimal_point_x: anchor },
+                            align: NumAlign { decimal_point_x: origin.0 + 60.0 },
                         },
-                    ],
-                ];
-                Table::new(*origin, col_w.clone(), *row_h, rows)
-                    .with_highlight(idx, 2)
-                    .render_table(fbuf);
+                        TableCell::Number {
+                            value: term,
+                            decimals: 3,
+                            align: NumAlign { decimal_point_x: origin.0 + 190.0 },
+                        },
+                        num(partial),
+                    ]);
+                    if i == 4 {
+                        break;
+                    }
+                }
+                let mut table = Table::new(*origin, col_w.clone(), *row_h, rows)
+                    .with_highlight(idx.min(5), 2);
+                table.font_px = 20.0;
+                table.render_table_with_font(fbuf, memo);
             }
         }
     }
@@ -1372,8 +1751,9 @@ fn draw_counter(
     t: f32,
     env: f32,
     font: &Font,
+    fontset: &FontSet,
     center_x: f32,
-    cache: &mut GlyphCache,
+    cache: &mut FontSetCache,
 ) {
     if env <= 0.0 {
         return;
@@ -1383,6 +1763,7 @@ fn draw_counter(
     col[3] *= env;
     draw_static(
         fbuf,
+        fontset,
         font,
         &text,
         c.size,
@@ -2023,7 +2404,19 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
     // 字体 / 缓存 / 背景噪声——全部在 API 内部处理。
     let bold = font_bold();
     let regular = font_regular();
-    let mut cache = GlyphCache::new();
+    let mut cache = FontSetCache::new();
+    let mut memo = GlyphMemo::regular();
+    // V3.3 字体系统：每次渲染扫描一次两级字体目录并构建回退链（非每帧），
+    // 换字体文件后下次渲染即生效。扫描失败（不应发生）降级内置兜底。
+    let math_font_set: FontSet = discover_font_set()
+        .unwrap_or_else(|_| embedded_only_set().expect("内置兜底字体须可装载"));
+    let math_fonts = MathFonts::Set(&math_font_set);
+    // V3.3 修 ζ tofu：普通文本也走回退链。正体字体固定槽 0（旧字符逐位不变），
+    // 用户字体补齐，再接内置数学兜底；标题/Caption/HUD 共用同一条链。
+    let regular_text_set: FontSet = build_text_font_set("PrismSansSC-Regular", FONT_REGULAR);
+    let bold_text_set: FontSet = build_text_font_set("PrismSansSC-Bold", FONT_BOLD);
+    // V3.3 · T03：整个成片共用一份 domain coloring 表缓存（按镜头键只建一次）。
+    let mut color_tables = ColoringCache::default();
     let fbm = Fbm::new(2, 2.0, 0.5);
     let seed: u64 = 0x9E37_79B1;
 
@@ -2061,12 +2454,12 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     if env <= 0.0 {
                         continue;
                     }
-                    let font = match k.font {
-                        FontKind::Bold => &bold,
-                        FontKind::Regular => &regular,
+                    let (font, text_set) = match k.font {
+                        FontKind::Bold => (&bold, &bold_text_set),
+                        FontKind::Regular => (&regular, &regular_text_set),
                     };
                     draw_kinetic(
-                        &mut fbuf, font, &k.content, k.size, k.color,
+                        &mut fbuf, text_set, font, &k.content, k.size, k.color,
                         k.center_x.unwrap_or(w as f32 * 0.5), k.y,
                         k.stagger, k.per_char, k.scale_from, k.rise_px, k.easing, t - k.at,
                         env, &mut cache,
@@ -2077,14 +2470,14 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     if env <= 0.0 {
                         continue;
                     }
-                    let font = match s.font {
-                        FontKind::Bold => &bold,
-                        FontKind::Regular => &regular,
+                    let (font, text_set) = match s.font {
+                        FontKind::Bold => (&bold, &bold_text_set),
+                        FontKind::Regular => (&regular, &regular_text_set),
                     };
                     let mut col = s.color;
                     col[3] *= env;
                     draw_static(
-                        &mut fbuf, font, &s.content, s.size, col,
+                        &mut fbuf, text_set, font, &s.content, s.size, col,
                         s.center_x.unwrap_or(w as f32 * 0.5), s.y,
                         s.letter_spacing, &mut cache,
                     );
@@ -2094,12 +2487,13 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     if env <= 0.0 {
                         continue;
                     }
-                    let font = match tw.font {
-                        FontKind::Bold => &bold,
-                        FontKind::Regular => &regular,
+                    let (font, text_set) = match tw.font {
+                        FontKind::Bold => (&bold, &bold_text_set),
+                        FontKind::Regular => (&regular, &regular_text_set),
                     };
                     draw_typewriter(
                         &mut fbuf,
+                        text_set,
                         font,
                         &tw.content,
                         tw.size,
@@ -2140,7 +2534,15 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     let mut style = c.style.clone();
                     style.color[3] *= env;
                     style.bg[3] *= env;
-                    render_caption(&mut fbuf, &regular, &c.content, &style, &mut cache);
+                    render_caption_with_fontset(
+                        &mut fbuf,
+                        &regular_text_set,
+                        &regular,
+                        &c.content,
+                        &style,
+                        &mut cache,
+                    )
+                    .expect("Caption 文本须被字体回退链覆盖");
                 }
                 Track::Image(img) => {
                     let env = fade_factor(t, img.at, img.in_sec, img.out_sec, img.out_at, spec.duration);
@@ -2195,12 +2597,12 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     if env <= 0.0 {
                         continue;
                     }
-                    let font = match c.font {
-                        FontKind::Bold => &bold,
-                        FontKind::Regular => &regular,
+                    let (font, text_set) = match c.font {
+                        FontKind::Bold => (&bold, &bold_text_set),
+                        FontKind::Regular => (&regular, &regular_text_set),
                     };
                     let center_x = c.center_x.unwrap_or(w as f32 * 0.5);
-                    draw_counter(&mut fbuf, c, t, env, font, center_x, &mut cache);
+                    draw_counter(&mut fbuf, c, t, env, font, text_set, center_x, &mut cache);
                 }
                 Track::Sequence(q) => {
                     let env = fade_factor(t, q.at, q.in_sec, q.out_sec, q.out_at, spec.duration);
@@ -2216,11 +2618,75 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     }
                     // 四消费者只读同一个 &EvalContext（本帧求值一次，已在外层构造）。
                     if let Some(ref ctx) = eval_ctx {
-                        draw_param_consumers(&mut fbuf, pt, ctx, env, &regular, &mut cache);
+                        draw_param_consumers(
+                            &mut fbuf, pt, ctx, env, &regular, &regular_text_set,
+                            &math_fonts, &mut cache, &mut memo, &mut color_tables,
+                        );
                     }
                 }
+                // ---- V3.4 新能力：全部只看到解析后的 Absolute 秒数 ----
+                Track::Formula(x) => {
+                    let env = fade_factor(
+                        t, x.at.as_seconds().unwrap_or(0.0), x.in_sec, x.out_sec, x.out_at, spec.duration,
+                    );
+                    capabilities::draw_formula(&mut fbuf, x, t, env, &math_font_set, &mut cache);
+                }
+                Track::Annot(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    capabilities::draw_annot(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                }
+                Track::Directional(x) => {
+                    capabilities::draw_directional(&mut fbuf, x, t, &regular_text_set, &regular, &mut cache);
+                }
+                Track::Count(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    capabilities::draw_count(&mut fbuf, x, t, env);
+                }
+                Track::Table(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    capabilities::draw_table(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                }
+                Track::NodeGraph(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    capabilities::draw_node_graph(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                }
+                Track::Progress(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    capabilities::draw_progress(&mut fbuf, x, t, env);
+                }
+                Track::Attach(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    capabilities::draw_attach(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                }
+                Track::Projection(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    capabilities::draw_projection(&mut fbuf, x, t, env);
+                }
+                Track::Composite(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    capabilities::draw_composite(&mut fbuf, x, t, env);
+                }
+                Track::History(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    capabilities::draw_history(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                }
+                Track::MatchCut(x) => capabilities::draw_match_cut(&mut fbuf, x, t),
+                // 帧级轨道（CameraFx / PostFx / TextureBg / Grade）在逐轨循环之后统一应用。
+                Track::CameraFx(_) | Track::PostFx(_) | Track::TextureBg(_) | Track::Grade(_) => {}
             }
         }
+
+        // 帧末效果链：纹理 → 调色 → 后处理 → 镜头（顺序固定，确定性）。
+        apply_frame_fx(&mut fbuf, &spec.tracks, t, spec.duration, fi as u64);
 
         let pixels = fbuf.to_framebuffer().pixels;
         on_frame(&pixels);
@@ -2638,7 +3104,8 @@ mod v32_param_e2e_tests {
         DeformKind, ParamSpec, PARAM_FORMULA, PARAM_FORMULA_MATRIX, PARAM_S, PARAM_S_COMPLEX,
         PARAM_ZETA, PARAM_ZETA_ABS,
     };
-    use prism_text::math_layout::layout_math;
+    use prism_text::math_fonts::MathFonts;
+    use prism_text::math_layout::{layout_math, layout_math_with_features};
 
     /// 构造单帧小型 clip（2fps × 0.5s ⇒ 1 帧），把参数轨挂上去。
     fn clip_with(consumers: Vec<ParamConsumer>, s: f64) -> ClipSpec {
@@ -2860,10 +3327,11 @@ mod v32_param_e2e_tests {
             format!("{v32:?}").as_bytes(),
             "旧公式布局调试字节流必须一致"
         );
+        let fonts = MathFonts::Single(&font);
         let mut fa = Fbuf16F::new(240, 120);
         let mut fb = Fbuf16F::new(240, 120);
-        draw_math_layout(&mut fa, &font, &legacy, 12.0, 80.0, [1.0; 4]);
-        draw_math_layout(&mut fb, &font, &v32, 12.0, 80.0, [1.0; 4]);
+        draw_math_layout(&mut fa, &fonts, &legacy, 12.0, 80.0, [1.0; 4], None, 0.0);
+        draw_math_layout(&mut fb, &fonts, &v32, 12.0, 80.0, [1.0; 4], None, 0.0);
         assert_eq!(
             fa.to_framebuffer().pixels,
             fb.to_framebuffer().pixels,

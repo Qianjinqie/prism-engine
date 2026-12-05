@@ -8,6 +8,84 @@
 
 ## 渲染行为变化清单
 
+### R-2026-12-05-V35-SYMBOLS-EXPAND：G6 符号表扩容与 ζ/η 回退链护栏（V3.5 · 能力盘点 §4.1 G6）
+
+- **受影响特性**：数论 / 复分析常用符号 `ν ξ ρ τ χ ℂ ℝ ℜ ℑ ∇ ⋯ ′ ⟨ ⟩` 及 `Re/Im` 的公式排版与像素。
+- **变化原因**：能力盘点 G6 定位 ρ、ξ、χ 等符号缺失会直接卡死黎曼猜想类内容。本轮扩容合成字形表与 `SYMBOL_NAMES`/`FUNCTION_NAMES`；同时修复 ζ/η 曾被误当合成字形、占用合成 gid 空间而破坏 V3.3 三层回退链护栏的问题——ζ/η 明确改由内置 `PrismMathFallback.ttf` 覆盖、走 `GlyphOrigin::Chain(i)`，不进合成表。
+- **视觉影响描述**：新增符号全部出墨、无 tofu（`is_math_gid` + 出墨非空双断言）；ζ/η 经 `Char(1)` 字体链解析 `gid≠0`，V3.3 字体系统反证断言保持成立。
+- **是否有开关**：无（随 V3.5 出片路径生效；无渲染期 hack）。
+
+### R-2026-xx-V33-FONT-SYSTEM：数学字形由「手绘残余」改为三层字体系统（V3.3 · 用户裁定替代架构 §3.1 F1）
+
+- **受影响特性**：所有含 `∑ ∫ ∏ ζ η α Γ ∞ √` 等数学符号的公式排版与像素；`MathGlyph` 的 gid 解析、advance、墨迹盒、斜体与大算子尺寸分支。
+- **变化原因**：架构 §3.1 原计划的 `Σ/∫/∏` 手绘重绘被用户否决，本轮把 `math_symbols.rs` 整段回滚到 `0023c76`（diff = 0），改为「用户导入字体 → 内置 OFL 兜底 → 手绘残余」三层优先级。新增 `math_fonts.rs`、两级目录运行时扫描（`.prism/fonts/` 优先、`~/.prism/fonts/` 兜底）、`GlyphSource` 溯源、`MathFonts::Single/Set` 统一旧 API；内置 `PrismMathFallback.ttf`（Noto Sans Math 子集，OFL 1.1，约 56 KB）随仓，LM Math 只由 `tools/setup_math_font.sh` 用户自取，项目不分发 LPPL/GUST 字体。
+- **视觉影响描述**：同一公式在「仅内置」与「内置 + LM Math」下像素哈希不同（反证断言①）；用户替换字体文件即生效，无需重编译；删掉手绘表 `∑/∫/∏` 条目后测试仍绿（反证⑤），证明不再依赖手绘几何。
+- **是否有开关**：有——通过是否安装字体文件选择来源；无渲染期 hack 开关。`layout_math(&Font, …)` 旧签名保留，内部包成 `MathFonts::Single`。
+
+### R-2026-xx-V33-LIMIT-GAP：BigOp 限位改按字体墨迹盒度量（V3.3 · 架构 §3.2 / §3.4 / §9 C1·C3）
+
+- **受影响特性**：`\sum_{…}^{…}` / `\int_{…}^{…}` / `\prod_{…}^{…}` 的上下限水平中心与垂直间隙。
+- **变化原因**：架构 §3.2 的 `InkBox` 与 §3.4 的 `BIGOP_METRICS` 落地，但 bbox 来源改为 `MathFonts::ink_box(&source, size)`，按字形来源取对应字体 hmtx/upem/轮廓；`limit_gap` 从「× 算子字号 0.12」改为「× 基座字号 0.10」。`MathGlyph.ink` 仍是 `INK_METRICS` 打开时填充。
+- **视觉影响描述**：`\int_{0}^{\infty}` 上下限墨心偏差 ≤ 0.5 px（实测见 `docs/V3.3-验收判据.md` C1）；`\sum` 上下限墨迹间隙落入 `[0.06,0.14] em`，V3.2 的 0.244 em 飘远消失；关 bit 后两条判据都判红。
+- **是否有开关**：有——`LayoutFeatures::INK_METRICS`(bit5) / `BIGOP_METRICS`(bit6)，只在 `MathParams::v33()` 打开，默认/v32 全关。
+
+### R-2026-xx-V33-OPERATOR-SPACING：正体算子走同源 hmtx 并补薄间距（V3.3 · 架构 §3.5 / §9 C4）
+
+- **受影响特性**：`\arg s` / `\sin x` / `\lim_{x→0} f` 等正体函数名与后继变量之间的间距。
+- **变化原因**：架构 §1.5 定位的 `multiscript` 轮廓 advance 与真实 cmap 字形不同源，累计压缩 10.2 px 导致 `g` 墨迹压住 `s` 4.6 px。本轮按 §3.5 把 `upright` 分支 advance 改走 `advance_px`，`atom_class` 加 `Class::Op`，`space_between` 加 `(Op, Ord) → thin_space`。
+- **视觉影响描述**：`g` 墨迹右缘 < `s` 墨迹左缘，间隙落在 `[0.10,0.22] em`（实测见验收文档 C4）；关 bit 后重叠重现。
+- **是否有开关**：有——`LayoutFeatures::OPERATOR_SPACING`(bit7)，仅 `v33()` 打开。
+
+### R-2026-xx-V33-ITALIC：斜体严格按 LaTeX 规则分流（V3.3 · 用户裁定替代架构 §11 Q3）
+
+- **受影响特性**：变量（`s/x/n`）、函数名（`sin/log/arg/max`）、数字、小写希腊（α/ζ）与大写希腊（Γ/Δ）的字形选择。
+- **变化原因**：架构 §11 Q3 原建议「V3.3 不做斜体、靠剪切伪造」，用户本轮明确要求做真斜体且禁止渲染器剪切。实现在 `math_fonts::italic_codepoint()` 按 Unicode 数学斜体段映射：变量斜、数字/函数名正、小写希腊斜、大写希腊正；缺码位时安全降级到原字符，不退化成错误字形。
+- **视觉影响描述**：公式出现真实正斜对比（不再是同一字形 + 不同 advance 的假区分）；落实在 `math_layout::glyph_codepoint()`——`MathFonts::Set` 路径按 `italic_codepoint_for()` 把变量/小写希腊映射到斜体码位再解析 gid，`MathGlyph.ch` 保留原字符供 FormulaSpot 定位。旧 `layout_math(&Font, …)` 单字体路径**不映射**，V3.1.2/V3.2 逐字节基线不变。内置兜底希腊斜体段不全时逐字回退，`v33_font_system::layout_fontset_applies_latex_italic_rules_end_to_end` 正向断言变量斜/数字正/函数名正/小写希腊按覆盖降级。
+- **是否有开关**：无独立开关（仅多字体 V3.3 出片路径生效；渲染器零剪切变换）。
+
+### R-2026-xx-V33-BIGOP-VARIANTS：display 大算子走 MATH 表 vertical variants（V3.3 · 架构 §3.1 / §9 C2 用户修订）
+
+- **受影响特性**：`∑ ∫ ∏` 在 display 尺寸下的字形选择与宽高比。
+- **变化原因**：用户裁定用字体替代手绘重绘后，架构 §3.1 的「重绘轮廓比例」不可直接执行；改为从 LM Math 的 MATH 表提取 `LM_DISPLAY_VARIANTS`（Σ/∫/∏ 的 base/display gid），排版层按尺寸选专用字形而不是等比缩放。内置 `PrismMathFallback` 无 MATH 表时降级为缩放。
+- **视觉影响描述**：安装 LM Math 后大算子比例命中用户实测字体真值（Σ=0.8917、∑=0.9430、∫=0.4977、∏=0.8310，各 ±0.02），与仅内置像素不同；架构 §9 C2 原 `[0.62,0.80]` 区间服务于被否决的手绘重绘方案，已按用户「已实测技术事实」改写为字体真值断言（见 `docs/V3.3-验收判据.md` C2）；手绘表删条目不影响结果。
+- **是否有开关**：有——由字体是否提供 MATH 表与 display 尺寸决定；无独立渲染开关。
+
+### R-2026-xx-V33-COMPONENTS：四个数学组件补齐信息量（V3.3 · 架构 §4.1–§4.3 / §9 C6·C7·C9）
+
+- **受影响特性**：`Axes` / `ComplexPlane` / `Table` / `Surface3D` 的刻度数字、轴标签、单位圆、向量箭头、幅角标注、单元格文本与填充面。
+- **变化原因**：架构 §1.7 R3 指出组件层「没有笔」；本轮新增 `components/text.rs`（`GlyphMemo`/`draw_text`）与 `components/ticks.rs`（`nice_ticks`），四个组件带默认值新字段 + `*_with_font` 方法，旧构造器与旧方法签名不变。
+- **视觉影响描述**：表格从 0.04% 非背景提升到 ≥6%；复平面从 1.56% 提升到 ≥8% 且标签 ≥8；坐标系从 0.72% 提升到 ≥4% 且刻度数字 ≥7；同输入两跑逐字节一致。
+- **是否有开关**：有——各新增字段带默认开关（如 `tick_labels` / `unit_circle` / `header_rows`），旧场景零影响。
+
+### R-2026-xx-V33-DOMAIN-COLORING：ζ 全精度 domain coloring 与三趟着色曲面（V3.3 · 架构 §5.1–§5.2 / §9 C5·C8）
+
+- **受影响特性**：S3 解析延拓镜头、S5 极点镜头的着色主视觉；`ParamConsumer::DomainColoring` / `Surface3DDeform`。
+- **变化原因**：架构 §5.1 曲面由纯线框改「填充 / 网格 / 微元」三趟 + Lambert；§5.2 新增 `ColoringTable`，ζ 全精度 512 阶不降精度，`BTreeMap` 按表键缓存，一镜头一表，推拉只做双线性采样。
+- **视觉影响描述**：曲面非背景占比 ≥40%、Wireframe 填充占比 <5%；色相 12 分箱熵 >2.0 bit；每帧上色实测 **7.339635 ms**（480×320），表构建 **364.287558 ms**（96×72，每镜头一次），已记入本条，不设墙钟断言。
+- **是否有开关**：有——`ShadeMode::{Wireframe,Filled,FilledWire}`、`ColorMap`、`ColoringFunc::{Zeta,Identity}`；默认 FilledWire + Zeta。
+
+### R-2026-xx-V33-FILM：声明式分镜 / 字幕 / 标题 / 公式高亮（V3.3 · 架构 §6.1–§6.3 / §9 C10·C11·C12）
+
+- **受影响特性**：`v33_film.mp4` 全片结构；5 段镜头、字幕底条、中文小标题、机位推拉与公式符号脉冲。
+- **变化原因**：架构 §6.1 的 `Storyboard`/`Shot`/`Subtitle`/`ComposeGrid`/`TitleCardStyle` 落到 `film.rs`；§6.2 `CameraMove`+`apply_camera` 纯函数作用于 Viewport；§6.3 `FormulaSpot` 走 `MathLayout::glyph_indices_of` + `draw_math_layout` 的 `highlight/pulse` 参数，字幕走 `Track::Caption`、标题走 `Track::Static/Kinetic`。
+- **视觉影响描述**：5 shots → 5 clips、总时长 150s；每镜头 ≥2 条中文字幕且用字命中 cmap；相邻抽帧点 IoU <0.6；spec 与抽帧均无 `V3.2/EVALCONTEXT/LAYER` 等开发标识。
+- **是否有开关**：有——`CameraMove::{None,Zoom,Pan}`、`trans_sec`（本片设 0 以精确 4500 帧）、`FormulaSpot.amp/hz`。
+
+### R-2026-xx-V33-ACCEPTANCE：T05 出片与全量门禁（V3.3 · 架构 §7.1–§7.3 / §8 T05 / §9）
+
+- **受影响特性**：新增 `v33_film.mp4`、`docs/V3.3-验收判据.md`、`tests/v33_acceptance.rs`；`CHANGELOG.md` 与 `docs/交付矩阵.md` 增补 V3.3 段。
+- **变化原因**：架构 §7.1 规格 1280×720 / 30fps / 150s / 4500 帧不变；§7.2 台本 5 段各 30s；§8 T05 要求脚本化抽帧逐条核对 C1–C12、release 全量通过数不降、受保护产物零改动。
+- **视觉影响描述**：产出独立 V3.3 样片，不触碰 `dist/`、`output/`、`gallery.png`、`v32_*.mp4`；8 个抽帧点 3/20/45/70/85/105/130/148s 的逐条通过/不通过表写入验收文档；同 spec 两跑帧序列 sha256 一致。全量 release 实测 **4946 passed / 0 failed / 0 ignored**（基线 4856，净增 +90）。
+- **是否有开关**：无（门禁只新增文件与断言，不改变既有渲染路径）。
+
+### R-2026-xx-V33-TEXT-FALLBACK：普通文本路径接入字体回退链，修 ζ/θ/∑ 静态 tofu（V3.3 · 阻断性 bug 修复）
+
+- **受影响特性**：`Track::Static`（大标题「黎曼 ζ 函数」）、`ParamConsumer::NumberHud`（`|ζ(s)| = 0.540`）、`Track::Kinetic` / `Typewriter` / `Caption` / `Counter` 等所有**非公式**文本里出现的非 ASCII 数学/希腊字符（ζ/θ/∑/∏/∞/√/±）。
+- **变化原因**：V3.3 首版只把公式路径接到 `MathFonts`/`FontSet`，静态文本仍在用内嵌 `PrismSansSC-Regular`（GB2312 + ASCII 子集，无 U+03B6），导致 t=10s 抽帧标题与右上角数值里的 ζ 显示为带叉方框 tofu。本轮新增 `prism_text::text_fallback`（`layout_text_with_fontset` / `draw_resolved_glyphs` / `FontSetCache`，缓存键含来源槽位防串），把普通文本也接到统一回退链：正体字体固定槽 0（V3.1.2/V3.2 已覆盖字符逐位不变）→ 用户字体 → 内置 `PrismMathFallback` → 手绘残余；`build_text_font_set` 从 `prism-author` 导出，出片与测试共用同一条链，避免口径分叉。
+- **视觉影响描述**：标题「黎曼 ζ 函数」、数值「|ζ(s)| = 0.540」里的 ζ 改为回退链解析的真实字形，不再是 tofu；ζ 从「Chain 字体槽」取轮廓（实测 gid=4183、origin=Chain(1)，来自 LM Math；仅内置时落到 PrismMathFallback）。`tests/v33_text_tofu.rs` 5 条断言：静态 ζ 墨迹须与回退链字形覆盖 >80%；故意切回纯 PrismSansSC 后同一断言覆盖率 0.200 变红（catch_unwind 反证）；改字 ζ→θ 画面必变；全 6 类文本源用字命中 cmap；θ/∑/∏/∞/√/± 逐一非 .notdef。`v33_film.mp4` sha256 因像素变化而更新。
+- **是否有开关**：无（解析/排版层统一回退；旧 `layout_text(&Font, …)` / `render_caption(&Font, …)` 单字体 API 保留，V3.1.2/V3.2 基线不变）。
+- **门禁实测**：`cargo test --workspace --release` **4953 passed / 0 failed / 0 ignored**（基线 4856，净增 +97；本条新增 7 条：5 条端到端 tofu 断言 + 2 条 `text_fallback` 单元测试）；`v33_film.mp4` 重出片后 sha256 `74d789f110760eb742ee921380dd9fd4fbb12bff2f625ec0b42a06eb9a3859da`。
+
 ### R-2026-xx-V32-ZETA-DISPATCH：ζ(s) 统一入口改走 η 延拓主路径（V3.2 · P0-d）
 
 - **受影响特性**：`prism_mathviz::zeta::zeta(s)` 公开入口在 `Re(s) > 1.05` 的求值结果，
@@ -567,6 +645,18 @@
   详见 `docs/v2.5-W0-算法选型报告.md` §14。
 
 ## 能力扩容清单（非 C15：特性扩容——此前被拒场景现在可渲染）
+
+### F-2026-12-05：V3.5 表达层能力补齐（24 项规范缺口 + 早期遗漏点，预发行 v3.5.0-rc1）
+
+- **扩容内容**：以漫士《黎曼猜想》为能力基准（五轮全片分析，见 `docs/能力盘点.md` 737 行），把引擎从「讲义级」补到「纪录片级」。四项决策已定：范围 31 项口径、素材用户优先否则程序化占位、无声 + 讲画共轴、能力展示片。落地的规范缺口——
+  - **G1 公式时间维度**：`MathLayout` 输出带时间戳 atom 序列，渲染层按 t 过滤 + 逐项高亮 / 变色。
+  - **G2 元素附着** / **G3 手绘标注层**（箭头 / 圈选 / 下划线 / 放大框 / 批注，带绘制进度）/ **G4 遮罩与混合** / **G5 镜头自由度**（旋转 / 跟随 / 震动）/ **G6 符号扩容** / **G7 史料五模板**（人物卡 / 文献卡 / 年份大字 / 知识地图 / 时间轴）。
+  - **F1 后处理链**（正式依赖 `prism-postfx`，bloom + 暗角 + 颗粒）、**F2 缓动**（`prism-anim`）、**F3 素材轨道**、**F4 路径生长 / 变形**、**F6 纹理**、**F7 调色**。F5 音频链按决策不接（片子无声）。
+  - **N13 公式局部改写 + tween**（`xⁿ→nˣ→n⁻ˢ`）/ **N14 计数驱动布局** / **N15+N18 表格重填与逐格着色** / **N16 矢量参与实拍构图** / **N17 讲画共轴**（`TimeRef` 由字幕时间戳驱动画面动作） / **N19 共享元素过渡**（match cut 降级版）/ **N20 方向性入退场** / **N21 节点图** / **N22 进度轴**。
+  - **N17 讲画共轴**为本轮性价比最高项：`TimeRef::{Absolute, CaptionAt, CaptionSpan}` 在 `Shot::to_clip_resolved` 一次性解析为绝对秒数，渲染层不改，旧手写秒数向后兼容。
+- **为何非 C15**：全部为新增能力 / 接线；新增 Track 变体不改旧 `ClipSpec` 与旧 Track 字段，V3.1–V3.3 黄金测试与台本逐位兼容。字体系统 / 符号扩容的渲染行为变化另见顶部 R 清单。
+- **是否有开关**：全部以新增 Track 变体 / 默认开关字段提供，旧场景零影响；后处理与缓动为出片管线接线。
+- **验收**：`crates/prism-author/tests/v34_capabilities.rs` 关系断言 11 条 + `prism-text` 229 条；能力级口径见 `docs/能力盘点.md` §6（换参数画面必须变）；V3.3 的 4500 帧回归通过。能力展示片 `output/v34_showcase.mp4`（640×360 / 24fps / 18s / 无声 / 深黑），QA 独立抽帧验过无 tofu、无塑料蓝。
 
 ### F-2026-11-15：V3.1.1 场景装配全链路接线（多球 / 多灯 / 新几何 / 材质等）
 

@@ -1,0 +1,77 @@
+%% V3.3 时序图：一支片子的渲染主干（分镜 → 帧循环 → 同源联动 → 三类视觉层）
+%% 关键约定：每帧只 eval 一次 EvalContext；domain coloring 表按镜头缓存一次；
+%%           所有组件绘制与公式排版都是纯函数（同输入同输出）。
+sequenceDiagram
+    autonumber
+    participant U as 工程师/作者
+    participant SB as Storyboard
+    participant SH as Shot
+    participant RS as render_short_concat
+    participant FR as 帧循环 (render.rs)
+    participant PT as ParamTrack
+    participant EC as EvalContext
+    participant CAM as apply_camera
+    participant DC as ColoringTable
+    participant CP as 2D 组件（复平面·坐标轴·表格）
+    participant S3 as Surface3D
+    participant ML as MathLayout
+    participant TX as draw_text / render_caption
+    participant MUX as MP4 封装
+
+    U->>SB: 构造 5 段 Shot（章节/字幕/轨道/机位/构图）
+    SB->>SH: 逐镜头 to_clip(TitleCardStyle)
+    SH->>SH: subtitles → Track::Caption（底条 + 禁则换行）
+    SH->>SH: chapter → Track::Static + Track::Accent
+    SH-->>SB: ClipSpec（duration = shot.duration）
+    SB->>RS: to_clips() → [ClipSpec; 5] + transitions + trans_sec
+
+    loop 每个镜头（5 段）
+        RS->>FR: 逐帧渲染（4500 帧总量）
+        loop 每帧 t
+            FR->>PT: 遍历 Track::Param
+            PT->>EC: eval_all(采样参数 → 派生表达式)
+            Note over EC: 每帧一次，构造后不可变<br/>四消费者只读同一份快照
+            EC-->>PT: EvalContext 快照
+
+            loop 每个 ParamConsumer（同源分发）
+                PT->>CAM: apply_camera(viewport, camera, t_local)
+                CAM-->>PT: 缩放/平移后的数学域（None 时逐位不变）
+
+                alt DomainColoring
+                    PT->>DC: 查表(domain, cols, rows, func)
+                    alt 首个帧（缓存未命中）
+                        DC->>EC: zeta(z) 全精度 512 阶（96×72 次）
+                        DC-->>PT: 新表（每镜头只算一次）
+                    end
+                    DC-->>PT: sample(re, im) 双线性上色（每帧 13.8 万像素）
+                else 复平面·坐标轴·表格
+                    PT->>CP: render_xxx_with(fbuf, font, GlyphMemo)
+                    CP->>TX: 刻度数字 / 轴标签 / 单元格文本
+                    TX-->>CP: 落像素（局部 memo，无全局状态）
+                    CP->>CP: 单位圆 / 三角箭头 / 幅角弧 + 角度标注
+                else Surface3DDeform
+                    PT->>S3: render_surface(fbuf, ctx, zbuf)
+                    S3->>S3: 趟1 填充四边形 + Lambert 明暗
+                    S3->>S3: 趟2 网格线（alpha 0.35）
+                    S3->>S3: 趟3 半透明微元
+                    S3->>TX: 三轴刻度数字
+                else FormulaBadge / FormulaSpot
+                    PT->>ML: layout_math_with_features(v33)
+                    ML->>ML: BigOp 限位按墨心居中 + 墨迹间隙
+                    ML->>ML: 正体算子真实 advance + 算子后薄间距
+                    ML-->>PT: MathLayout（glyphs 带 InkBox）
+                    PT->>PT: draw_math_layout(高亮下标, 脉冲相位)
+                end
+            end
+
+            FR->>TX: Track::Caption → presets::render_caption（中文旁白 + 底条）
+            TX-->>FR: 字幕层
+            FR->>FR: Track::Static/Kinetic → 中文小标题层
+            FR-->>RS: 单帧 RGBA8
+        end
+        RS->>RS: 段间转场（Dissolve / Push，trans_sec）
+    end
+    RS->>MUX: 4500 帧 → write_mp4_from_jpegs
+    MUX-->>U: v33_film.mp4（1280×720 / 30fps / 150s）
+
+    Note over U,MUX: 确定性：同 spec 两次渲染帧序列 sha256 逐位一致<br/>判据：C1–C12 由抽帧（3/20/45/70/85/105/130/148 s）逐项核验

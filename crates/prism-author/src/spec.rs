@@ -4,6 +4,7 @@
 //! [`crate::render_short`] 即可产出 MP4。所有"脏活"都收进渲染实现内部。
 
 use crate::easing::EasingKind;
+pub use crate::timeline::TimeRef;
 use prism_text::presets::CaptionStyle;
 use std::sync::Arc;
 
@@ -32,6 +33,10 @@ pub enum Background {
     Aurora,
     /// 扫描线预设：暗渐变 + 等距水平细扫描线（CRT 质感）。
     Scanline,
+    /// 近纯黑预设：极微垂直渐变（≈#020203 → #040406）+ 极弱中性冷白辉光 +
+    /// 暗角 + 缓慢波动，**无彩色辉光、无扫描线**。用于数学 / 纪录片类高对比
+    /// 画面——避免 `DarkGlow` 的冷青辉光把背景染成"蓝色科技 PPT"的塑料感。
+    DeepBlack,
 }
 
 /// 逐字 kinetic 入场轨道。
@@ -623,6 +628,65 @@ pub enum Track {
     Sequence(SequenceTrack),
     /// 参数联动轨（V3.2 · P0-d）：每帧先求值一次 `EvalContext`，四消费者同源。
     Param(prism_mathviz::param::ParamTrack),
+    // ---- V3.4 能力补齐（新增变体，旧变体语义零改动）----
+    /// G1/N13 公式时间维度 + 局部改写。
+    Formula(FormulaTrack),
+    /// G3 手绘标注层。
+    Annot(AnnotTrack),
+    /// N20 方向性入场 / 退场。
+    Directional(DirectionalCard),
+    /// N14 元素计数驱动布局。
+    Count(CountTrack),
+    /// N15/N18 表格重填 + 逐格着色。
+    Table(TableTrack),
+    /// N21 节点图。
+    NodeGraph(NodeGraphTrack),
+    /// N22 进度轴 / 导航条。
+    Progress(ProgressAxisTrack),
+    /// G2 元素附着 / 跨视图连线。
+    Attach(AttachTrack),
+    /// N16 矢量层参与实拍构图（透视 + 投影）。
+    Projection(ProjectionTrack),
+    /// G4 遮罩与混合模式。
+    Composite(CompositeTrack),
+    /// G5 镜头自由度（帧末统一应用）。
+    CameraFx(CameraFxTrack),
+    /// F1 后处理 pass（帧末统一应用）。
+    PostFx(PostFxTrack),
+    /// F6 程序化纹理。
+    TextureBg(TextureBgTrack),
+    /// F7 调色（帧末统一应用）。
+    Grade(GradeTrack),
+    /// G7 史料模板层。
+    History(HistoryCardTrack),
+    /// N19 共享元素过渡（match cut 降级版）。
+    MatchCut(MatchCutTrack),
+}
+
+impl Track {
+    /// 把本轨内全部 `TimeRef` 一次性解析为绝对秒数（N17）。
+    pub fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        match self {
+            Self::Formula(t) => t.resolve_times(table),
+            Self::Annot(t) => t.resolve_times(table),
+            Self::Directional(t) => t.resolve_times(table),
+            Self::Count(t) => t.resolve_times(table),
+            Self::Table(t) => t.resolve_times(table),
+            Self::NodeGraph(t) => t.resolve_times(table),
+            Self::Progress(t) => t.resolve_times(table),
+            Self::Attach(t) => t.resolve_times(table),
+            Self::Projection(t) => t.resolve_times(table),
+            Self::Composite(t) => t.resolve_times(table),
+            Self::CameraFx(t) => t.resolve_times(table),
+            Self::PostFx(t) => t.resolve_times(table),
+            Self::TextureBg(t) => t.resolve_times(table),
+            Self::Grade(t) => t.resolve_times(table),
+            Self::History(t) => t.resolve_times(table),
+            Self::MatchCut(t) => t.resolve_times(table),
+            // 旧轨全为绝对秒数，无需解析（向后兼容）。
+            _ => {}
+        }
+    }
 }
 
 /// 短片声明式规格——作者对外唯一需要构造的结构。
@@ -714,4 +778,825 @@ pub enum Transition {
         /// `b` 的入场侧（`a` 从对侧退出）。
         dir: WipeDir,
     },
+}
+
+// ===========================================================================
+// V3.4 · 能力补齐（G/F/N 全部编号落在 Track 变体上，不改任何旧字段）
+// ===========================================================================
+//
+// 设计纪律：所有新能力都是**新增 Track 变体**，旧 `ClipSpec` / 旧 Track 的
+// 字段一个不动——因此 V3.1–V3.3 的黄金测试、台本、API 全部逐位兼容。
+// 新轨道的“动作时刻”一律用 [`TimeRef`]，在 `Shot::to_clip` 阶段解析为绝对
+// 秒数（N17）；渲染层只看到 `Absolute`。
+
+/// 时间引用可解析trait：把内部全部 `TimeRef` 一次性解析为绝对秒数。
+pub trait TimeBound {
+    /// 原地解析（`Shot::to_clip` 调用；渲染层不再解析）。
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]);
+}
+
+#[inline]
+fn resolve_one(r: &mut TimeRef, table: &[Vec<(f32, f32)>]) {
+    *r = TimeRef::Absolute(r.resolve(table));
+}
+
+// ---- G1 / N13：公式时间维度 + 局部改写 ----
+
+/// 带时间戳的公式 atom（G1）。
+///
+/// `x/y/size` 为公式坐标（y 向上），由 `prism_text::math_layout` 输出后
+/// 交给本结构；`at` 为该 atom 的显影时刻；`key` 是跨改写保持身份的稳定键
+/// （N19 match cut 也复用它）。
+#[derive(Debug, Clone)]
+pub struct MathAtom {
+    /// 字符（经 `FontSet::resolve_glyph` 回退链渲染，不得为 tofu）。
+    pub ch: char,
+    /// 公式坐标 x（相对公式左缘）。
+    pub x: f32,
+    /// 公式坐标 y（基线以上为正）。
+    pub y: f32,
+    /// 字号（px）。
+    pub size: f32,
+    /// 显影时刻（N17：可绑定字幕）。
+    pub at: TimeRef,
+    /// 该 atom 的颜色（逐项变色 / 高亮）。
+    pub color: [f32; 4],
+}
+
+/// 公式局部改写（N13）：把第 `index` 个 atom 就地换成 `ch`。
+///
+/// `to_x` / `to_y` 为 `Some` 时逐点 tween 到新位置（如 `xⁿ → nˣ` 的底数/指数
+/// 对调）；`None` 表示位置不变。未列入 `rewrites` 的 atom **位置与像素完全
+/// 不变**——这是验收口径的机械保证，不是近似。
+#[derive(Debug, Clone)]
+pub struct AtomRewrite {
+    /// 被改写的 atom 下标。
+    pub index: usize,
+    /// 改写起始时刻（N17 可绑定字幕）。
+    pub at: TimeRef,
+    /// tween 时长（秒；`<=0` 为瞬时替换）。
+    pub dur: f32,
+    /// 替换后的字符。
+    pub ch: char,
+    /// 目标 x（`None` = 保持原位）。
+    pub to_x: Option<f32>,
+    /// 目标 y（`None` = 保持原位）。
+    pub to_y: Option<f32>,
+    /// 替换后的颜色。
+    pub color: [f32; 4],
+}
+
+/// 公式轨道（G1 + N13）：逐 atom 显影 / 变色 / 就地改写。
+#[derive(Debug, Clone)]
+pub struct FormulaTrack {
+    /// 带时间戳的 atom 序列。
+    pub atoms: Vec<MathAtom>,
+    /// 公式左缘 x（设备像素）。
+    pub x: f32,
+    /// 公式基线 y（设备像素）。
+    pub baseline_y: f32,
+    /// atom 显影淡入时长（秒）。
+    pub reveal_sec: f32,
+    /// 局部改写表（N13）。
+    pub rewrites: Vec<AtomRewrite>,
+    /// 整轨出现时刻。
+    pub at: TimeRef,
+    /// 整轨淡入时长。
+    pub in_sec: f32,
+    /// 整轨淡出时长。
+    pub out_sec: f32,
+    /// 整轨淡出绝对锚点。
+    pub out_at: Option<f32>,
+}
+
+impl TimeBound for FormulaTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+        for a in &mut self.atoms { resolve_one(&mut a.at, table); }
+        for r in &mut self.rewrites { resolve_one(&mut r.at, table); }
+    }
+}
+
+/// 改写后的 atom 状态（纯函数结果，供测试与渲染共用）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtomState {
+    /// 当前字符。
+    pub ch: char,
+    /// 当前 x。
+    pub x: f32,
+    /// 当前 y。
+    pub y: f32,
+    /// 当前颜色。
+    pub color: [f32; 4],
+    /// 显影不透明度（0 = 尚未显影）。
+    pub alpha: f32,
+}
+
+// ---- G3：手绘标注层 ----
+
+/// 标注几何（全部为设备像素坐标）。
+#[derive(Debug, Clone)]
+pub enum AnnotKind {
+    /// 箭头（带绘制进度；端点改坐标箭头必须跟着变）。
+    Arrow {
+        /// 起点。
+        from: [f32; 2],
+        /// 终点。
+        to: [f32; 2],
+        /// 箭头翼长（px）。
+        head: f32,
+    },
+    /// 手绘圈选（椭圆 + 确定性抖动）。
+    Circle {
+        /// 中心 x。
+        cx: f32,
+        /// 中心 y。
+        cy: f32,
+        /// 横半径。
+        rx: f32,
+        /// 纵半径。
+        ry: f32,
+        /// 抖动幅度（px；0 = 规则椭圆）。
+        wobble: f32,
+    },
+    /// 下划线 / 上划线。
+    Underline {
+        /// 左端 x。
+        x0: f32,
+        /// 右端 x。
+        x1: f32,
+        /// 基线 y。
+        y: f32,
+        /// 抖动幅度。
+        wobble: f32,
+    },
+    /// 局部放大框（内框 + 到原位置的引线）。
+    Magnifier {
+        /// 框左 x。
+        x: f32,
+        /// 框顶 y。
+        y: f32,
+        /// 框宽。
+        w: f32,
+        /// 框高。
+        h: f32,
+        /// 放大倍率（>1；改变倍率画面必须变）。
+        zoom: f32,
+    },
+    /// 手写批注（文本；逐字显影）。
+    Note {
+        /// 批注内容。
+        text: String,
+        /// 基线 x。
+        x: f32,
+        /// 基线 y。
+        y: f32,
+        /// 字号。
+        size: f32,
+    },
+}
+
+/// 手绘标注轨道（G3）：所有标注都带绘制进度。
+#[derive(Debug, Clone)]
+pub struct AnnotTrack {
+    /// 标注几何。
+    pub kind: AnnotKind,
+    /// 颜色。
+    pub color: [f32; 4],
+    /// 线宽（px）。
+    pub width: f32,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 绘制时长（秒）。
+    pub draw_sec: f32,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for AnnotTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N20：方向性入场 / 退场 ----
+
+/// 运动方向（N20：改方向参数，轨迹必须变）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// 自左侧入场 / 向左退场。
+    Left,
+    /// 自右侧入场 / 向右退场。
+    Right,
+    /// 自上方入场 / 向上退场。
+    Up,
+    /// 自下方入场 / 向下退场。
+    Down,
+}
+
+impl Direction {
+    /// 单位方向向量（设备坐标，y 向下）。
+    #[inline]
+    pub fn vector(self) -> [f32; 2] {
+        match self {
+            Self::Left => [-1.0, 0.0],
+            Self::Right => [1.0, 0.0],
+            Self::Up => [0.0, -1.0],
+            Self::Down => [0.0, 1.0],
+        }
+    }
+}
+
+/// 方向性入场/退场卡片（N20）：取代淡入淡出。
+#[derive(Debug, Clone)]
+pub struct DirectionalCard {
+    /// 卡片文字。
+    pub content: String,
+    /// 落位矩形 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 卡片底色。
+    pub color: [f32; 4],
+    /// 文字色。
+    pub text_color: [f32; 4],
+    /// 字号。
+    pub size: f32,
+    /// 入场时刻。
+    pub at: TimeRef,
+    /// 入场时长（秒）。
+    pub in_sec: f32,
+    /// 退场时刻。
+    pub exit_at: TimeRef,
+    /// 退场时长（秒）。
+    pub exit_dur: f32,
+    /// 入场方向。
+    pub dir_in: Direction,
+    /// 退场方向。
+    pub dir_out: Direction,
+    /// 位移距离（px）。
+    pub distance: f32,
+    /// 退场是否压暗（`true` = 压暗退出）。
+    pub dim_exit: bool,
+}
+
+impl TimeBound for DirectionalCard {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+        resolve_one(&mut self.exit_at, table);
+    }
+}
+
+/// 方向卡片在时刻 `t` 的状态（纯函数）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionState {
+    /// 当前左上角 x。
+    pub x: f32,
+    /// 当前左上角 y。
+    pub y: f32,
+    /// 亮度乘子（压暗退出 < 1）。
+    pub dim: f32,
+}
+
+// ---- N14：元素计数驱动布局 ----
+
+/// 自动排布方式（N14）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CountLayout {
+    /// 单行等距。
+    Row,
+    /// 网格（显式列数；元素数不足时末行左对齐）。
+    Grid {
+        /// 列数。
+        cols: usize,
+    },
+    /// 圆周等距。
+    Circle {
+        /// 半径（px）。
+        radius: f32,
+    },
+}
+
+/// 参数 → 个数 → 自动排布（2 → 6 → 36）。
+#[derive(Debug, Clone)]
+pub struct CountTrack {
+    /// 元素个数（参数驱动）。
+    pub count: usize,
+    /// 排布方式。
+    pub layout: CountLayout,
+    /// 布局盒 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 单个元素边长（px）。
+    pub size: f32,
+    /// 元素颜色。
+    pub color: [f32; 4],
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 逐个显影总时长（秒；第 i 个在 `at + i * reveal_sec / count` 出现）。
+    pub reveal_sec: f32,
+}
+
+impl TimeBound for CountTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N15 / N18：表格重填 + 逐格状态着色 ----
+
+/// 表格轨道（N15 + N18）：格线位置只由 `rows/cols/box_rect` 决定，
+/// 值与颜色由 `values` / `states` 决定 → 改参数值时格线位置不变。
+#[derive(Debug, Clone)]
+pub struct TableTrack {
+    /// 行数。
+    pub rows: usize,
+    /// 列数。
+    pub cols: usize,
+    /// 表格盒 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 单元格文本（行主序；不足的格留空）。
+    pub values: Vec<String>,
+    /// 每格离散状态（行主序；索引 `palette`）。
+    pub states: Vec<u8>,
+    /// 状态色表。
+    pub palette: Vec<[f32; 4]>,
+    /// 文本色。
+    pub text_color: [f32; 4],
+    /// 格线色。
+    pub grid_color: [f32; 4],
+    /// 字号。
+    pub font_size: f32,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 逐格显影总时长（秒）。
+    pub reveal_sec: f32,
+}
+
+impl TimeBound for TableTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N21：节点图 ----
+
+/// 节点图组件（N21）：节点逐个出现 + 连线逐条画出。
+#[derive(Debug, Clone)]
+pub struct NodeGraphTrack {
+    /// 节点中心（设备像素）。
+    pub nodes: Vec<[f32; 2]>,
+    /// 边（节点下标对）。
+    pub edges: Vec<(usize, usize)>,
+    /// 节点标签（可短于节点数）。
+    pub labels: Vec<String>,
+    /// 节点半径。
+    pub radius: f32,
+    /// 节点颜色。
+    pub node_color: [f32; 4],
+    /// 边颜色。
+    pub edge_color: [f32; 4],
+    /// 标签色。
+    pub text_color: [f32; 4],
+    /// 标签字号。
+    pub font_size: f32,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 节点逐个出现总时长。
+    pub node_sec: f32,
+    /// 连线逐条画出总时长。
+    pub edge_sec: f32,
+}
+
+impl TimeBound for NodeGraphTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N22：进度轴 / 导航条 ----
+
+/// 横向进度轴（N22）：轴 + 逐段填充 + 章节刻度。
+#[derive(Debug, Clone)]
+pub struct ProgressAxisTrack {
+    /// 左 x。
+    pub x: f32,
+    /// 顶 y。
+    pub y: f32,
+    /// 总宽。
+    pub w: f32,
+    /// 轴高。
+    pub h: f32,
+    /// 目标进度（0..1）。
+    pub progress: f32,
+    /// 章节刻度位置（0..1）。
+    pub chapters: Vec<f32>,
+    /// 填充色。
+    pub fill_color: [f32; 4],
+    /// 底轴色。
+    pub back_color: [f32; 4],
+    /// 刻度色。
+    pub tick_color: [f32; 4],
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 填充时长。
+    pub fill_sec: f32,
+}
+
+impl TimeBound for ProgressAxisTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- G2：元素附着 / 跨视图连线 ----
+
+/// 附着目标（G2）。
+#[derive(Debug, Clone)]
+pub enum AttachTarget {
+    /// 点沿折线按参数 `param ∈ [0,1]` 定位（路径改形状，点必须跟着走）。
+    PathParam {
+        /// 折线顶点。
+        path: Vec<[f32; 2]>,
+        /// 路径参数（0 = 起点，1 = 终点）。
+        param: f32,
+    },
+    /// 绑定到某个元素位置（标签跟随）。
+    Element {
+        /// 元素锚点。
+        point: [f32; 2],
+    },
+}
+
+impl AttachTarget {
+    /// 解析为设备坐标。
+    pub fn point(&self) -> [f32; 2] {
+        match self {
+            Self::Element { point } => *point,
+            Self::PathParam { path, param } => {
+                if path.len() < 2 {
+                    return [0.0, 0.0];
+                }
+                let p = param.clamp(0.0, 1.0);
+                let total: f32 = path.windows(2).map(|w| {
+                    let dx = w[1][0] - w[0][0];
+                    let dy = w[1][1] - w[0][1];
+                    (dx * dx + dy * dy).sqrt()
+                }).sum();
+                if total <= 0.0 {
+                    return path[0];
+                }
+                let mut want = total * p;
+                for w in path.windows(2) {
+                    let dx = w[1][0] - w[0][0];
+                    let dy = w[1][1] - w[0][1];
+                    let seg = (dx * dx + dy * dy).sqrt();
+                    if seg <= 0.0 { continue; }
+                    if want <= seg {
+                        let u = want / seg;
+                        return [w[0][0] + dx * u, w[0][1] + dy * u];
+                    }
+                    want -= seg;
+                }
+                path[path.len() - 1]
+            }
+        }
+    }
+}
+
+/// 附着轨道（G2）：点绑路径 / 标签绑元素 / 跨视图连线。
+#[derive(Debug, Clone)]
+pub struct AttachTrack {
+    /// 多个附着目标（≥2 且 `link=true` 即跨视图连线）。
+    pub targets: Vec<AttachTarget>,
+    /// 点半径。
+    pub radius: f32,
+    /// 点 / 连线颜色。
+    pub color: [f32; 4],
+    /// 是否把目标依次连线（跨视图联动标记）。
+    pub link: bool,
+    /// 附着标签（绑定到第一个目标）。
+    pub label: Option<String>,
+    /// 标签字号。
+    pub font_size: f32,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for AttachTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N16：矢量层参与实拍构图 ----
+
+/// 透视投影轨道（N16）：把图源映射到任意四边形（带投影/阴影）。
+#[derive(Debug, Clone)]
+pub struct ProjectionTrack {
+    /// 图源（用户提供优先；缺失时用程序化纯色/渐变占位）。
+    pub source: ImageSource,
+    /// 目标四边形 `[TL, TR, BR, BL]`（设备像素）。
+    pub quad: [[f32; 2]; 4],
+    /// 阴影偏移（px）。
+    pub shadow: [f32; 2],
+    /// 阴影不透明度。
+    pub shadow_alpha: f32,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for ProjectionTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- G4：遮罩与混合模式 ----
+
+/// 图层混合模式（G4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    /// 常规 alpha 合成。
+    Normal,
+    /// 线性加算。
+    Add,
+    /// 滤色。
+    Screen,
+    /// 正片叠底。
+    Multiply,
+}
+
+/// 遮罩形状（G4；矩形 / 椭圆，像素级裁剪）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaskShape {
+    /// 矩形 `[x, y, w, h]`。
+    Rect([f32; 4]),
+    /// 椭圆包围盒 `[x, y, w, h]`。
+    Ellipse([f32; 4]),
+}
+
+/// 带遮罩与混合模式的合成轨道（G4）。
+#[derive(Debug, Clone)]
+pub struct CompositeTrack {
+    /// 图源。
+    pub source: ImageSource,
+    /// 落位 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 混合模式。
+    pub blend: BlendMode,
+    /// 可选遮罩。
+    pub mask: Option<MaskShape>,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for CompositeTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- G5：镜头自由度 ----
+
+/// 全帧镜头效果（G5）：旋转 / 跟随 / 震动；在帧末统一应用。
+#[derive(Debug, Clone)]
+pub struct CameraFxTrack {
+    /// 旋转角（度；绕 `pivot`）。
+    pub rotation_deg: f32,
+    /// 旋转中心（`None` = 画幅中心）。
+    pub pivot: Option<[f32; 2]>,
+    /// 跟随目标点（画面中心移向该点）。
+    pub follow: Option<[f32; 2]>,
+    /// 震动幅度（px；接 `prism_anim::Wiggle` 确定性噪声）。
+    pub shake: f32,
+    /// 震动种子。
+    pub seed: u64,
+    /// 生效时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for CameraFxTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- F1：后处理链 ----
+
+/// 出片后处理 pass（F1）：bloom + 暗角 + 颗粒，接 `prism-postfx`。
+#[derive(Debug, Clone)]
+pub struct PostFxTrack {
+    /// 是否启用 bloom。
+    pub bloom: bool,
+    /// bloom 阈值。
+    pub bloom_threshold: f32,
+    /// bloom 半径。
+    pub bloom_radius: u32,
+    /// bloom 强度。
+    pub bloom_intensity: f32,
+    /// 是否启用暗角。
+    pub vignette: bool,
+    /// 暗角强度。
+    pub vignette_strength: f32,
+    /// 暗角起点。
+    pub vignette_inner: f32,
+    /// 是否启用颗粒。
+    pub grain: bool,
+    /// 颗粒幅度。
+    pub grain_amount: f32,
+    /// 颗粒种子。
+    pub grain_seed: u64,
+    /// 生效时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for PostFxTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- F6：纹理 ----
+
+/// 程序化纹理种类（F6，接 `prism-texture`）。
+#[derive(Debug, Clone)]
+pub enum TextureKind {
+    /// 纸张纤维。
+    Paper {
+        /// 纤维强度。
+        fiber: f32,
+        /// 斑块强度。
+        blotch: f32,
+        /// 纸基色。
+        base: [f32; 3],
+    },
+    /// 噪波。
+    Noise {
+        /// 噪波幅度。
+        amount: f32,
+    },
+}
+
+/// 纹理叠加轨道（F6）。
+#[derive(Debug, Clone)]
+pub struct TextureBgTrack {
+    /// 纹理种类。
+    pub kind: TextureKind,
+    /// 落位 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 叠加不透明度。
+    pub alpha: f32,
+    /// 种子。
+    pub seed: u64,
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for TextureBgTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- F7：调色 ----
+
+/// 二级调色轨道（F7，接 `prism-aesthetic::LiftGammaGain`）。
+#[derive(Debug, Clone)]
+pub struct GradeTrack {
+    /// lift（RGB）。
+    pub lift: [f32; 3],
+    /// gamma（RGB）。
+    pub gamma: [f32; 3],
+    /// gain（RGB）。
+    pub gain: [f32; 3],
+    /// 生效时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for GradeTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- G7：史料模板层 ----
+
+/// 史料排版模板（G7）：五类纪录片论据，全部基于 Image/StaticText/线。
+#[derive(Debug, Clone)]
+pub enum HistoryTemplate {
+    /// 人物卡：肖像 + 姓名 + 生卒年 + 一句名言。
+    PersonCard {
+        /// 姓名。
+        name: String,
+        /// 生卒年。
+        years: String,
+        /// 名言。
+        quote: String,
+        /// 肖像（用户未提供则用纯色/渐变占位）。
+        portrait: ImageSource,
+    },
+    /// 文献卡：文献截图 + 标题 + 说明。
+    DocumentCard {
+        /// 标题。
+        title: String,
+        /// 说明。
+        note: String,
+        /// 文献图（占位可行）。
+        scan: ImageSource,
+    },
+    /// 年份 / 数字大字卡。
+    YearCard {
+        /// 大字（如 "1914"）。
+        year: String,
+        /// 附注。
+        note: String,
+    },
+    /// 知识地图：节点 + 连线 + 章节编号。
+    KnowledgeMap {
+        /// 节点名。
+        nodes: Vec<String>,
+        /// 边。
+        edges: Vec<(usize, usize)>,
+    },
+    /// 时间轴对比：双线事件。
+    Timeline {
+        /// `(年份, 事件)`。
+        events: Vec<(String, String)>,
+    },
+}
+
+/// 史料卡片轨道（G7）。
+#[derive(Debug, Clone)]
+pub struct HistoryCardTrack {
+    /// 模板。
+    pub template: HistoryTemplate,
+    /// 卡片盒 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 卡片底色。
+    pub bg: [f32; 4],
+    /// 强调色。
+    pub accent: [f32; 4],
+    /// 文本色。
+    pub text_color: [f32; 4],
+    /// 出现时刻。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for HistoryCardTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N19：共享元素过渡（match cut，降级版）----
+
+/// 共享元素过渡（N19）：同一元素保持身份，仅改 transform。
+///
+/// 降级版不做形状变形——`source` 在前后两个版式里是**同一个 ImageSource 克
+/// 隆**，只插值 `[x,y,w,h]`。端点严格等于 `from_box` / `to_box`，因此过渡
+/// 首尾帧像素连续无跳变。
+#[derive(Debug, Clone)]
+pub struct MatchCutTrack {
+    /// 共享元素图源。
+    pub source: ImageSource,
+    /// 前版式矩形。
+    pub from_box: [f32; 4],
+    /// 后版式矩形。
+    pub to_box: [f32; 4],
+    /// 过渡起点。
+    pub at: TimeRef,
+    /// 过渡时长。
+    pub dur: f32,
+}
+
+impl TimeBound for MatchCutTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+/// 过渡矩形插值（纯函数，端点精确）。
+#[inline]
+pub fn match_cut_box(from: [f32; 4], to: [f32; 4], u: f32) -> [f32; 4] {
+    let u = u.clamp(0.0, 1.0);
+    [
+        from[0] + (to[0] - from[0]) * u,
+        from[1] + (to[1] - from[1]) * u,
+        from[2] + (to[2] - from[2]) * u,
+        from[3] + (to[3] - from[3]) * u,
+    ]
 }

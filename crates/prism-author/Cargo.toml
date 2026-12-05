@@ -27,6 +27,13 @@ prism-core = { path = "../prism-core" }
 prism-dsl = { path = "../prism-dsl" }
 # V3.2 P0-d：Track::Param 的求值上下文与数学组件（顶层依赖 mathviz，无环）。
 prism-mathviz = { path = "../prism-mathviz" }
+# V3.4 第一批（F1/F2/F6/F7）：把此前只在 dev/example 可见的能力正式接进出片链。
+# 依赖方向均无环：postfx/texture/aesthetic → render → core/math；anim 只依赖 math/noise。
+prism-postfx = { path = "../prism-postfx" }
+prism-render = { path = "../prism-render" }
+prism-texture = { path = "../prism-texture" }
+prism-aesthetic = { path = "../prism-aesthetic" }
+prism-anim = { path = "../prism-anim" }
 
 # example（calculus_film）的 BGM 实时合成复用 prism-audio（振荡器 + ADSR +
 # 鼓机 + 混音）。仅 dev 依赖：不影响本 crate 的公开 API 与库构建。
@@ -44,6 +51,4 @@ prism-gpu = { path = "../prism-gpu" }
 # 路径依赖：零第三方、不影响库公开 API 与下游构建。
 # 注：prism-core 已在 [dependencies]（v1.5-C 转场下沉），此处不再重复声明。
 prism-math = { path = "../prism-math" }
-prism-postfx = { path = "../prism-postfx" }
-prism-render = { path = "../prism-render" }
 prism-rt = { path = "../prism-rt" }

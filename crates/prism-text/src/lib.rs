@@ -37,14 +37,22 @@ use crate::math_symbols::{advance_for_gid, fallback_gid, MATH_UNITS_PER_EM};
 use crate::raster::{blit_glyph, render_glyph, GlyphBitmap};
 use crate::ttf::{Font, FontError};
 
+/// 内嵌**数学兜底字体**（SIL OFL 1.1；Noto Sans Math 子集，改名 PrismMathFallback）。
+///
+/// 数学字体系统三层优先级的第 2 层：用户导入字体优先，本字体兜底，手绘符号表最后。
+/// 见 [`math_fonts`] 与 `font_data/LICENSE`（OFL）、`THIRD-PARTY-NOTICES.md`。
+pub const FONT_MATH_FALLBACK: &[u8] = include_bytes!("../font_data/PrismMathFallback.ttf");
+
 pub mod cache;
 pub mod gsub;
+pub mod math_fonts;
 pub mod layout;
 pub mod layout_grid;
 pub mod math_ast;
 pub mod math_parse;
 pub mod math_layout;
 pub mod math_symbols;
+pub mod metrics;
 pub mod multiscript_font;
 pub mod node;
 pub mod opentype;
@@ -54,6 +62,7 @@ pub mod raster;
 pub mod reveal;
 pub mod sdf;
 pub mod shaping;
+pub mod text_fallback;
 pub mod ttf;
 pub mod vertical;
 
@@ -77,6 +86,19 @@ pub const FONT_MULTISCRIPT: &[u8] = include_bytes!("../assets/prism_multiscript.
 pub fn font_regular() -> ttf::Font<'static> {
     ttf::Font::parse(FONT_REGULAR)
         .expect("内嵌 PrismSansSC-Regular.ttf 必须可解析（构建期校验通过）")
+}
+
+/// 进程内**单例** Regular 字体（V3.3 · T01 交付；供组件层造笔用）。
+///
+/// 语义与 [`font_regular`] 逐位一致（同一份 `include_bytes!` 常量字节、同一个
+/// 解析函数），差别只在**只解析一次**：`OnceLock` 缓存后返回 `&'static` 引用。
+///
+/// 为什么需要：组件层（`prism-mathviz::components::text`）每帧要画刻度数字 /
+/// 表头 / 单元格文本，若每帧 `Font::parse` 一次会重复解析 12 万个字节的表。
+/// 字体字节是编译期常量 ⇒ 单例化不引入任何状态，纯函数性不受影响（G2）。
+pub fn font_regular_cached() -> &'static ttf::Font<'static> {
+    static CACHE: std::sync::OnceLock<ttf::Font<'static>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(font_regular)
 }
 
 /// 解析内嵌 Bold 字体。

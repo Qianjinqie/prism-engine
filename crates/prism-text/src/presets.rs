@@ -19,8 +19,10 @@ use prism_raster::fill_path;
 use crate::cache::GlyphCache;
 use crate::layout::{layout_text, Align, TextParams};
 use crate::raster::{blit_glyph, draw_glyphs};
+use crate::text_fallback::{draw_resolved_glyphs, layout_text_with_fontset, FontSetCache};
 use crate::ttf::Font;
 use crate::vertical::layout_vertical;
+use crate::{FontError, FontSet};
 
 /// 字幕条样式。
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +109,56 @@ pub fn render_caption(
     let dx = bar_x0 + style.pad_x - gx0;
     let dy = bar_y0 + style.pad_y;
     draw_glyphs(fbuf, font, &layout.glyphs, style.font_size, style.color, dx, dy, cache);
+}
+
+/// 字体回退链版字幕（V3.3 · 修 ζ/θ/∑ 在 Caption 路径的 tofu）。
+///
+/// 与 [`render_caption`] 共用同一套底条与禁则规则，仅把「gid 来源」换成
+/// `FontSet`。`base` 仍传正体字体，只用于行高/基线度量，保证已覆盖字符的
+/// 版心逐位不变；新字形（如 ζ）按来源字体 hmtx/upem 参与排版与光栅。
+pub fn render_caption_with_fontset(
+    fbuf: &mut Fbuf16F,
+    fontset: &FontSet,
+    base: &Font,
+    text: &str,
+    style: &CaptionStyle,
+    cache: &mut FontSetCache,
+) -> Result<(), FontError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let vw = fbuf.width as f32;
+    let ref_w = (vw - style.pad_x * 2.0).max(1.0);
+    let params = TextParams {
+        font_size: style.font_size,
+        line_spacing: style.line_spacing,
+        max_width: ref_w,
+        align: Align::Center,
+        ..TextParams::default()
+    };
+    let out = layout_text_with_fontset(fontset, base, text, &params)?;
+    if out.layout.glyphs.is_empty() {
+        return Ok(());
+    }
+    let bar_w = (out.layout.width + style.pad_x * 2.0).min(vw);
+    let bar_h = out.layout.height + style.pad_y * 2.0;
+    let bar_x0 = ((vw - bar_w) * 0.5).max(0.0);
+    let bar_y0 = (fbuf.height as f32 - style.margin_bottom - bar_h).max(0.0);
+    fill_rect(fbuf, bar_x0, bar_y0, bar_w, bar_h, style.bg);
+    let gx0 = out.layout.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+    let dx = bar_x0 + style.pad_x - gx0;
+    let dy = bar_y0 + style.pad_y;
+    draw_resolved_glyphs(
+        fbuf,
+        fontset,
+        cache,
+        &out.layout.glyphs,
+        &out.resolved_by_char,
+        style.font_size,
+        style.color,
+        dx,
+        dy,
+    )
 }
 
 /// 逐字动画样式。
