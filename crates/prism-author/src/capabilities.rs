@@ -350,6 +350,36 @@ pub fn count_positions(count: usize, layout: CountLayout, b: [f32; 4]) -> Vec<[f
             let a = (i as f32 / n as f32) * std::f32::consts::TAU;
             [x + w * 0.5 + radius * a.cos(), y + h * 0.5 + radius * a.sin()]
         }).collect(),
+        // ---- V3.6 · N30：锥面 / 螺旋 / 沿路径 ----
+        CountLayout::Cone { radius, height } => (0..n).map(|i| {
+            // 自底向上：高度线性推进，底面半径线性收束到锥顶；方位角按黄金角
+            // 展开（确定性常数，不 accum 浮点状态），形成圆锥点阵 / 光锥。
+            let u = if n == 1 { 0.0 } else { i as f32 / (n - 1) as f32 };
+            let a = i as f32 * 2.3999632_f32;
+            let rr = radius * (1.0 - u);
+            [x + w * 0.5 + rr * a.cos(), y + h - height * u + rr * a.sin() * 0.35]
+        }).collect(),
+        CountLayout::Spiral { turns } => (0..n).map(|i| {
+            let u = if n == 1 { 0.0 } else { i as f32 / (n - 1) as f32 };
+            let a = u * turns.max(0.0) * std::f32::consts::TAU;
+            let rr = u * w.min(h) * 0.5 * 0.9;
+            [x + w * 0.5 + rr * a.cos(), y + h * 0.5 + rr * a.sin()]
+        }).collect(),
+        CountLayout::Path { points } => {
+            if points.is_empty() {
+                Vec::new()
+            } else {
+                (0..n).map(|i| {
+                    let u = if n == 1 { 0.0 } else { i as f32 / (n - 1) as f32 };
+                    let seg = u * (points.len() - 1) as f32;
+                    let k = seg.floor() as usize;
+                    let f = seg - k as f32;
+                    let a = points[k.min(points.len() - 1)];
+                    let b = points[(k + 1).min(points.len() - 1)];
+                    [x + a[0] + (b[0] - a[0]) * f, y + a[1] + (b[1] - a[1]) * f]
+                }).collect()
+            }
+        }
     }
 }
 
@@ -357,7 +387,7 @@ pub fn count_positions(count: usize, layout: CountLayout, b: [f32; 4]) -> Vec<[f
 pub fn draw_count(fbuf: &mut Fbuf16F, track: &CountTrack, t: f32, env: f32) {
     if env <= 0.0 || track.count == 0 { return; }
     let at = track.at.as_seconds().unwrap_or(0.0);
-    let pts = count_positions(track.count, track.layout, track.box_rect);
+    let pts = count_positions(track.count, track.layout.clone(), track.box_rect);
     let s = track.size;
     for (i, p) in pts.iter().enumerate() {
         let reveal_at = at + track.reveal_sec * i as f32 / track.count as f32;

@@ -8,6 +8,27 @@ pub use crate::timeline::TimeRef;
 use prism_text::presets::CaptionStyle;
 use std::sync::Arc;
 
+/// 自定义字体入口（V3.6 · N25）。
+///
+/// 字体是用户资产，引擎只留入口、不夹带第三方二进制（D2 / 字体合规）：
+/// - `path = Some(..)`：运行时优先读用户字体文件（两级目录
+///   `.prism/fonts/` → `~/.prism/fonts/` 由调用方解析后传入）；
+/// - `bytes`：无文件时的程序化占位字节（默认内嵌 OFL 子集）；
+/// - 最终一律装配成 `FontSet` 并走 `resolve_glyph` / `GlyphOrigin::Chain(i)`
+///   回退链，链尾接内置 Noto Sans Math 子集，绝不静默 tofu。
+///
+/// 保持 `Copy` 是为了向后兼容：既有 `FormulaPart::Text(.., FontKind, ..)`
+/// 等用法不需要改动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomFontSpec {
+    /// 字体标签（诊断信息）。
+    pub label: &'static str,
+    /// 占位字节（用户提供优先；缺省时用内嵌 OFL 子集）。
+    pub bytes: &'static [u8],
+    /// 用户字体文件路径（`None` = 用 `bytes`）。
+    pub path: Option<&'static str>,
+}
+
 /// 字体选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontKind {
@@ -15,6 +36,8 @@ pub enum FontKind {
     Bold,
     /// 常规。
     Regular,
+    /// 自定义字体（N25：手写 / 便利贴字形入口，走回退链）。
+    Custom(&'static CustomFontSpec),
 }
 
 /// 背景预设。
@@ -661,6 +684,28 @@ pub enum Track {
     History(HistoryCardTrack),
     /// N19 共享元素过渡（match cut 降级版）。
     MatchCut(MatchCutTrack),
+    // ---- V3.6 能力补齐（12 项；旧变体语义零改动）----
+    /// N23 运动拖尾 / 径向光束条痕（连续场主体图元，非滤镜）。
+    Trail(TrailTrack),
+    /// N24 代码 / 终端截图渲染 + 语法高亮。
+    Code(CodeTrack),
+    /// N25 手写字体 + 便利贴 / 拍立得贴纸。
+    Sticky(StickyNoteTrack),
+    /// N26 尺度 / 数量级可视化。
+    Scale(ScaleTrack),
+    /// N27 仪表盘 / 极坐标图元。
+    Gauge(GaugeTrack),
+    /// N28 透视网格状态映射（依赖 F8 的 3D 通道）。
+    Board3D(Board3DTrack),
+    /// N29 异质双视口同屏联动（代码 | 3D，共享 EvalContext）。
+    DualViewport(DualViewportTrack),
+    /// N30 锥面 / 螺旋 / 沿路径布局（CountLayout 扩展，复用 CountTrack）。
+    /// F8 3D 场景 / 模型导入接出片（新增深度通道）。
+    Scene3D(Scene3DTrack),
+    /// F10 粒子系统接出片（发射器内置 N23 拖尾）。
+    ParticleField(ParticleFieldTrack),
+    /// F11 生成艺术接出片（复用 PathTrack 光栅核心）。
+    GenArt(GenArtTrack),
 }
 
 impl Track {
@@ -683,6 +728,16 @@ impl Track {
             Self::Grade(t) => t.resolve_times(table),
             Self::History(t) => t.resolve_times(table),
             Self::MatchCut(t) => t.resolve_times(table),
+            Self::Trail(t) => t.resolve_times(table),
+            Self::Code(t) => t.resolve_times(table),
+            Self::Sticky(t) => t.resolve_times(table),
+            Self::Scale(t) => t.resolve_times(table),
+            Self::Gauge(t) => t.resolve_times(table),
+            Self::Board3D(t) => t.resolve_times(table),
+            Self::DualViewport(t) => t.resolve_times(table),
+            Self::Scene3D(t) => t.resolve_times(table),
+            Self::ParticleField(t) => t.resolve_times(table),
+            Self::GenArt(t) => t.resolve_times(table),
             // 旧轨全为绝对秒数，无需解析（向后兼容）。
             _ => {}
         }
@@ -1059,7 +1114,7 @@ pub struct MotionState {
 // ---- N14：元素计数驱动布局 ----
 
 /// 自动排布方式（N14）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CountLayout {
     /// 单行等距。
     Row,
@@ -1072,6 +1127,24 @@ pub enum CountLayout {
     Circle {
         /// 半径（px）。
         radius: f32,
+    },
+    // ---- V3.6 · N30：三种连续场布局 ----
+    /// 锥面布局：沿高度螺旋收束到锥顶（圆锥点阵 / 光锥）。
+    Cone {
+        /// 底面半径（px）。
+        radius: f32,
+        /// 锥高（px）。
+        height: f32,
+    },
+    /// 平面螺旋（阿基米德螺线，确定性逐点求值）。
+    Spiral {
+        /// 圈数。
+        turns: f32,
+    },
+    /// 沿折线路径等距排布（用户提供的点集；无素材时给程序化占位折线）。
+    Path {
+        /// 路径顶点（设备像素）。
+        points: Vec<[f32; 2]>,
     },
 }
 
@@ -1379,6 +1452,11 @@ pub struct CameraFxTrack {
     pub at: TimeRef,
     /// 淡入时长。
     pub in_sec: f32,
+    // ---- V3.6 · F9：相机预设接出片（旧字段语义零改动，默认 None）----
+    /// 推拉摇移预设（Dolly/Truck/Pedestal/Pant/Tilt/Zoom），逐时刻 `pose(t)`。
+    pub camera_move: Option<prism_anim::CameraMove>,
+    /// 希区柯克变焦（位置-焦距耦合）。
+    pub dolly_zoom: Option<prism_anim::DollyZoom>,
 }
 
 impl TimeBound for CameraFxTrack {
@@ -1584,6 +1662,441 @@ pub struct MatchCutTrack {
 }
 
 impl TimeBound for MatchCutTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ===========================================================================
+// V3.6 · 五视频能力补齐（N23–N30 + F8/F10/F11；F9 见 CameraFxTrack 扩展字段）
+// ===========================================================================
+
+// ---- N23：运动拖尾 / 径向光束条痕 ----
+
+/// 连续场条痕发射器（N23；与 F10 粒子发射器共用 [`trail_segment`] 核心）。
+///
+/// 拖尾是**画面主体图元**而非后处理滤镜：每帧从同一发射点径向射出 `rays`
+/// 条线段，长度由 `trail_sec × speed` 决定。改 `trail_sec` 同一时刻条痕像素
+/// 长度必变（§7 验收）。
+#[derive(Debug, Clone)]
+pub struct TrailTrack {
+    /// 发射点（设备像素）。
+    pub origin: [f32; 2],
+    /// 射线数。
+    pub rays: usize,
+    /// 扇形张角（度；360 = 全向径向爆发）。
+    pub spread_deg: f32,
+    /// 拖尾时长（秒）：条痕像素长度 = `trail_sec × speed`。
+    pub trail_sec: f32,
+    /// 视觉速度（px/s）。
+    pub speed: f32,
+    /// 确定性种子（逐条长度 / 初相由 hash 派生，无全局 RNG）。
+    pub seed: u64,
+    /// 条痕颜色。
+    pub color: [f32; 4],
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for TrailTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N24：代码 / 终端截图 + 语法高亮 ----
+
+/// 语法高亮配色表（N24）：与 token 类别一一对应，渲染层按此表取色。
+///
+/// 验收锚点：改 `keyword` 色，关键字 token 像素颜色必须变；配色表不参与
+/// 词法分析，故 token 类别保持稳定（治本，不为个案打补丁）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntaxPalette {
+    /// 关键字色（视频一为橙色）。
+    pub keyword: [f32; 4],
+    /// 内置类型 / 函数色。
+    pub builtin: [f32; 4],
+    /// 字符串色。
+    pub string_lit: [f32; 4],
+    /// 数字色。
+    pub number: [f32; 4],
+    /// 注释色。
+    pub comment: [f32; 4],
+    /// 普通标识符色。
+    pub ident: [f32; 4],
+    /// 标点色。
+    pub punct: [f32; 4],
+    /// 行号栏**底色**（与行号文本色分离；同色会导致行号不可见）。
+    pub gutter: [f32; 4],
+    /// 行号**文本**色（独立色，保证字形像素与栏底色不同）。
+    pub gutter_text: [f32; 4],
+    /// 终端底色。
+    pub bg: [f32; 4],
+}
+
+impl Default for SyntaxPalette {
+    fn default() -> Self {
+        Self {
+            keyword: [1.0, 0.55, 0.20, 1.0],   // 橙：视频一的代码高亮
+            builtin: [0.32, 0.78, 0.95, 1.0],
+            string_lit: [0.55, 0.85, 0.55, 1.0],
+            number: [0.85, 0.70, 1.0, 1.0],
+            comment: [0.34, 0.38, 0.44, 1.0],
+            ident: [0.84, 0.89, 0.94, 1.0],
+            punct: [0.62, 0.66, 0.72, 1.0],
+            gutter: [0.055, 0.075, 0.105, 0.94],
+            gutter_text: [0.62, 0.70, 0.80, 1.0],
+            bg: [0.015, 0.02, 0.03, 0.94],
+        }
+    }
+}
+
+/// 代码 / 终端截图轨道（N24）。
+#[derive(Debug, Clone)]
+pub struct CodeTrack {
+    /// 源码文本（词法着色由 `prism-code` 纯函数完成）。
+    pub code: String,
+    /// 终端盒 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 字号（px）。
+    pub font_size: f32,
+    /// 行高（px；0 = 取 `font_size × 1.45`）。
+    pub line_height: f32,
+    /// 高亮配色表。
+    pub palette: SyntaxPalette,
+    /// 行号开关（验收锚点：关掉左侧像素必须变）。
+    pub line_numbers: bool,
+    /// 可见行数（0 = 全部；终端滚动用）。
+    pub visible_lines: usize,
+    /// 额外关键字（用户私有 DSL 词表）。
+    pub extra_keywords: Vec<String>,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for CodeTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N25：手写字体 + 便利贴 / 拍立得贴纸 ----
+
+/// 贴纸轨道（N25）：纸片 + 胶带 + 投影 + 轻微旋转，文字走字体回退链。
+#[derive(Debug, Clone)]
+pub struct StickyNoteTrack {
+    /// 手写批注文本。
+    pub content: String,
+    /// 字体（`FontKind::Custom` = 用户手写字体入口）。
+    pub font: FontKind,
+    /// 贴纸盒 `[x, y, w, h]`（旋转前）。
+    pub box_rect: [f32; 4],
+    /// 纸片颜色。
+    pub paper_color: [f32; 4],
+    /// 胶带颜色。
+    pub tape_color: [f32; 4],
+    /// 投影偏移（px；复用 `ProjectionTrack` 的阴影口径）。
+    pub shadow: [f32; 2],
+    /// 投影不透明度。
+    pub shadow_alpha: f32,
+    /// 胶带角度（度）：改它贴纸旋转角必须变（验收锚点）。
+    pub tape_angle_deg: f32,
+    /// 字号（px）。
+    pub font_size: f32,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for StickyNoteTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N26 / N27 / N28：数学组件轨道 ----
+
+/// 尺度可视化轨道（N26）。
+#[derive(Debug, Clone)]
+pub struct ScaleTrack {
+    /// 物理量数值（以 `from` 为单位）。
+    pub quantity: f64,
+    /// 原单位。
+    pub from: prism_mathviz::components::scale_ruler::UnitKind,
+    /// 目标单位。
+    pub to: prism_mathviz::components::scale_ruler::UnitKind,
+    /// 绘制盒 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 刻度 / 换算链颜色。
+    pub color: [f32; 4],
+    /// 巨数颜色。
+    pub number_color: [f32; 4],
+    /// 字号（px）。
+    pub font_px: f32,
+    /// 巨数逐位生长期（秒）。
+    pub reveal_sec: f32,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+}
+
+impl TimeBound for ScaleTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+/// 仪表盘轨道（N27）。
+#[derive(Debug, Clone)]
+pub struct GaugeTrack {
+    /// 盘面规格（指针角度 / 弧段阈值）。
+    pub gauge: prism_mathviz::components::gauge::GaugeSpec,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for GaugeTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+/// 3D 棋盘轨道（N28；依赖 F8 的投影 / 深度通道）。
+#[derive(Debug, Clone)]
+pub struct Board3DTrack {
+    /// 棋盘规格（状态表 + 棋子实例绑定）。
+    pub board: prism_mathviz::components::board3d::Board3DSpec,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for Board3DTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- N29：异质双视口 ----
+
+/// 双视口轨道（N29）：左代码视口 + 右 3D 预览视口，共享同一 `EvalContext`。
+///
+/// 共享参数 `shared_param` 同时驱动左侧代码里的数值文本与右侧物体的机位：
+/// 改 `Track::Param` 的源值，同一帧两侧同步变化（§7 验收）。
+#[derive(Debug, Clone)]
+pub struct DualViewportTrack {
+    /// 左侧代码视口。
+    pub left: CodeTrack,
+    /// 右侧 3D 视口。
+    pub right: Scene3DTrack,
+    /// 共享参数 id（从本帧 `EvalContext` 取标量）。
+    pub shared_param: prism_mathviz::ParamId,
+    /// 代码文本中的变量名（参数值以 `let name = <v>;` 注入首行）。
+    pub param_label: String,
+    /// 参数 → 机位推进倍率（world 单位）。
+    pub view_scale: f32,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for DualViewportTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- F8：3D 场景 / 模型导入 ----
+
+/// 3D 场景源（F8；素材用户提供优先，缺省用程序化占位）。
+#[derive(Debug, Clone)]
+pub enum SceneSource {
+    /// 程序化占位立方体（无外部素材时的诚实占位）。
+    Placeholder,
+    /// 程序化细分球（D2 占位：多面 / 有棱 / 有前后遮挡，运镜可见）。
+    IcoSphere {
+        /// 细分级数（0=20 面，1=80 面，2=320 面）。
+        subdivisions: u32,
+        /// 世界半径。
+        radius: f32,
+    },
+    /// 用户提供的 OBJ 文本（运行时读入；引擎不夹带模型）。
+    ObjText(Arc<String>),
+    /// 用户提供的 glTF 二进制（GLB）。
+    GlbBytes(Arc<Vec<u8>>),
+    /// 用户提供的 glTF JSON + 配套 BIN。
+    GltfJson(Arc<String>, Arc<Vec<u8>>),
+}
+
+impl SceneSource {
+    /// 从 OBJ 文件读取（D2：用户提供优先）。
+    pub fn from_obj_file(path: &str) -> Result<Self, String> {
+        std::fs::read_to_string(path)
+            .map(|s| Self::ObjText(Arc::new(s)))
+            .map_err(|e| format!("OBJ 读取失败：{path}（{e}）"))
+    }
+
+    /// 从 GLB 文件读取。
+    pub fn from_glb_file(path: &str) -> Result<Self, String> {
+        std::fs::read(path)
+            .map(|b| Self::GlbBytes(Arc::new(b)))
+            .map_err(|e| format!("GLB 读取失败：{path}（{e}）"))
+    }
+}
+
+/// 3D 场景轨道（F8）：携带场景源 + 相机 + 视口，走深度通道合成。
+#[derive(Debug, Clone)]
+pub struct Scene3DTrack {
+    /// 场景源。
+    pub source: SceneSource,
+    /// 相机位姿（eye/target/fov）。
+    pub view: prism_mathviz::render3d::View3DState,
+    /// 屏幕视口 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 占位 / 无材质网格的基础色。
+    pub base_color: [f32; 4],
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+    /// 淡入时长。
+    pub in_sec: f32,
+}
+
+impl TimeBound for Scene3DTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- F10 / N23：粒子场 ----
+
+/// 发射器参数（F10；与 `prism_particles::Emitter` 同语义，拆成纯数据以便 Track Clone）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmitterParams {
+    /// 确定性种子（同种子两遍逐位一致）。
+    pub seed: u64,
+    /// 发射原点（world 单位）。
+    pub origin: [f32; 3],
+    /// 发射球半径。
+    pub radius: f32,
+    /// 发射率（粒子/秒）；改它存活粒子数必变。
+    pub rate: f32,
+    /// 初速度基准。
+    pub speed: f32,
+    /// 速度抖动比。
+    pub speed_jitter: f32,
+    /// 生存期（秒）。
+    pub lifetime: f32,
+    /// 初始尺寸。
+    pub size: f32,
+    /// 局部重力。
+    pub gravity: [f32; 3],
+}
+
+impl Default for EmitterParams {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            origin: [0.0; 3],
+            radius: 0.0,
+            rate: 60.0,
+            speed: 1.0,
+            speed_jitter: 0.2,
+            lifetime: 2.0,
+            size: 2.5,
+            gravity: [0.0; 3],
+        }
+    }
+}
+
+/// 力场种类（F10；复用 `prism_particles::force::ForceSet` 的确定性件）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParticleForce {
+    /// 无力场。
+    None,
+    /// 常力（重力 / 风）。
+    Constant {
+        /// 加速度向量（world/s²）。
+        accel: [f32; 3],
+    },
+    /// 点吸引子。
+    Attractor {
+        /// 吸引中心。
+        center: [f32; 3],
+        /// 强度。
+        strength: f32,
+    },
+}
+
+/// 粒子场轨道（F10 + N23 拖尾）。
+#[derive(Debug, Clone)]
+pub struct ParticleFieldTrack {
+    /// 发射器参数。
+    pub emitter: EmitterParams,
+    /// 力场。
+    pub force: ParticleForce,
+    /// 屏幕视口 `[x, y, w, h]`（world 的 x/y 映射到视口）。
+    pub box_rect: [f32; 4],
+    /// 拖尾时长（秒）；与 N23 共用 `trail_segment`。
+    pub trail_sec: f32,
+    /// 粒子 / 条痕颜色。
+    pub color: [f32; 4],
+    /// 活跃粒子容量。
+    pub capacity: usize,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+}
+
+impl TimeBound for ParticleFieldTrack {
+    fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
+        resolve_one(&mut self.at, table);
+    }
+}
+
+// ---- F11：生成艺术 ----
+
+/// 生成算法（F11；六种生成器，输出统一为路径集合）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenAlgorithm {
+    /// 流场。
+    FlowField,
+    /// 差分生长。
+    DifferentialGrowth,
+    /// 细胞自动机。
+    CellularAutomata,
+    /// Voronoi 艺术。
+    Voronoi,
+    /// 分形（Mandelbrot）。
+    Fractal,
+    /// 噪声调制。
+    NoiseModulation,
+}
+
+/// 生成艺术轨道（F11）：换算法 → 同一时刻输出路径集合不同。
+#[derive(Debug, Clone)]
+pub struct GenArtTrack {
+    /// 算法。
+    pub algorithm: GenAlgorithm,
+    /// 确定性种子。
+    pub seed: u64,
+    /// 绘制盒 `[x, y, w, h]`。
+    pub box_rect: [f32; 4],
+    /// 路径颜色。
+    pub color: [f32; 4],
+    /// 逐路径绘制时长（秒；0 = 立即全绘）。
+    pub draw_sec: f32,
+    /// 出现时刻（讲画共轴）。
+    pub at: TimeRef,
+}
+
+impl TimeBound for GenArtTrack {
     fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
         resolve_one(&mut self.at, table);
     }

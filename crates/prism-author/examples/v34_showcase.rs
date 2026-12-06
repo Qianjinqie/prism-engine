@@ -75,7 +75,7 @@ fn main() {
     tracks.push(Track::CameraFx(CameraFxTrack {
         rotation_deg: 1.2, pivot: Some([W as f32 * 0.5, H as f32 * 0.5]),
         follow: None, shake: 1.5, seed: 77,
-        at: span(7, 0.3), in_sec: 0.3,
+        at: span(7, 0.3), in_sec: 0.3, camera_move: None, dolly_zoom: None,
     }));
 
     // ---- F3/F4：图源轨（占位）/ 序列 / 路径生长与变形 ----

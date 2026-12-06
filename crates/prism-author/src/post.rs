@@ -10,6 +10,7 @@
 
 use crate::capabilities::blend_pixel;
 use crate::render::fade_factor;
+use crate::v36;
 use crate::spec::{
     BlendMode, CameraFxTrack, GradeTrack, PostFxTrack, TextureBgTrack, TextureKind, Track,
 };
@@ -155,11 +156,23 @@ fn apply_camera(fbuf: &mut Fbuf16F, track: &CameraFxTrack, t: f32, duration: f32
     let follow = track.follow.unwrap_or([w * 0.5, h * 0.5]);
     let shift_x = (w * 0.5 - follow[0]) * env;
     let shift_y = (h * 0.5 - follow[1]) * env;
+    // V3.6 · F9：相机预设的 pose(t) 眼位进入画面——x/y 转平移，z 转视距缩放。
+    // Dolly（沿视线）与 Truck（沿右轴）在同 t 的眼位向量不同 ⇒ 画面必变。
+    let eye = v36::camera_eye_at(track, t);
+    let pose_shift_x = eye[0] * h * 0.02 * env;
+    let pose_shift_y = eye[1] * h * 0.02 * env;
+    let zoom = if eye[2].abs() > 1e-6 {
+        (5.0 / (5.0 - eye[2])).clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
     let src = std::mem::replace(fbuf, Fbuf16F::new(fbuf.width, fbuf.height));
     for y in 0..src.height {
         for x in 0..src.width {
-            let sx0 = x as f32 + shake_x + shift_x;
-            let sy0 = y as f32 + shake_y + shift_y;
+            let px = x as f32 + shake_x + shift_x + pose_shift_x;
+            let py = y as f32 + shake_y + shift_y + pose_shift_y;
+            let sx0 = pivot[0] + (px - pivot[0]) / zoom;
+            let sy0 = pivot[1] + (py - pivot[1]) / zoom;
             let dx = sx0 - pivot[0];
             let dy = sy0 - pivot[1];
             let sx = pivot[0] + dx * cos + dy * sin;
@@ -224,7 +237,7 @@ mod tests {
     fn camera_rotation_changes_pixels() {
         let mk = |deg: f32| CameraFxTrack {
             rotation_deg: deg, pivot: None, follow: None, shake: 0.0, seed: 0,
-            at: TimeRef::at(0.0), in_sec: 0.0,
+            at: TimeRef::at(0.0), in_sec: 0.0, camera_move: None, dolly_zoom: None,
         };
         let mut a = base_fbuf();
         let mut b = base_fbuf();

@@ -1,0 +1,9 @@
+[package]
+name = "prism-code"
+version = "0.1.0"
+edition = "2021"
+
+# V3.6 · N24：轻量代码排版 crate。
+# 只做「词法着色 + 行号 + 排版」的纯数据变换，零第三方依赖、零文件 IO、
+# 零字体职责（字形与回退链交给 prism-text / prism-author）。
+# 依赖方向：prism-code 不依赖任何 workspace crate，author 单向依赖它。

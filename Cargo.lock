@@ -83,24 +83,34 @@ dependencies = [
  "prism-aesthetic",
  "prism-anim",
  "prism-audio",
+ "prism-code",
  "prism-core",
  "prism-dsl",
+ "prism-genart",
+ "prism-geometry",
  "prism-gpu",
  "prism-io",
  "prism-math",
  "prism-mathviz",
  "prism-mux",
  "prism-noise",
+ "prism-particles",
+ "prism-physics",
  "prism-postfx",
  "prism-raster",
  "prism-render",
  "prism-rt",
  "prism-text",
  "prism-texture",
+ "prism-vector",
 ]
 
 [[package]]
 name = "prism-bytes"
+version = "0.1.0"
+
+[[package]]
+name = "prism-code"
 version = "0.1.0"
 
 [[package]]

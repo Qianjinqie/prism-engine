@@ -53,6 +53,8 @@ pub mod post;
 pub mod render;
 pub mod spec;
 pub mod timeline;
+/// V3.6 · 五视频能力补齐（N23–N30 + F8–F11）的状态函数与渲染器。
+pub mod v36;
 
 pub use combinators::{
     expand_by_name, KenBurns, LowerThird, MorphBetween, MorphKind, SplitScreen, TitleCard,
@@ -60,6 +62,8 @@ pub use combinators::{
 pub use easing::EasingKind;
 pub use film::{ComposeGrid, Shot, Storyboard, Subtitle, TitleCardStyle};
 pub use prism_mathviz::param::{CameraEase, CameraMove};
+// V3.6 · F9：镜头预设来自 prism-anim（与 mathviz 的 2D Zoom/Pan 不同）。
+pub use prism_anim::{CameraMove as CameraMove3D, CameraPose, DollyZoom};
 pub use prism_text::presets::CaptionStyle;
 pub use render::{
     build_text_font_set, render_rgba_frames_each, render_short, render_short_avi, render_short_avi_faded,
@@ -75,6 +79,10 @@ pub use spec::{
     Track, Transition, TypewriterText, WipeDir, AnnotKind, AnnotTrack, CameraFxTrack,
     AttachTarget, AttachTrack, DirectionalCard, MotionState, ProjectionTrack, CompositeTrack,
     GradeTrack, MatchCutTrack,
+    // V3.6 新增规格类型。
+    CustomFontSpec, TrailTrack, CodeTrack, SyntaxPalette, StickyNoteTrack, ScaleTrack,
+    GaugeTrack, Board3DTrack, DualViewportTrack, SceneSource, Scene3DTrack, EmitterParams,
+    ParticleForce, ParticleFieldTrack, GenAlgorithm, GenArtTrack,
 };
 pub use timeline::TimeRef;
 

@@ -34,6 +34,24 @@ impl GeneratorOutput {
     pub fn covered_area(&self) -> f32 {
         self.coverage.data.iter().sum()
     }
+
+    /// 统一路径视图：优先用生成器显式轮廓；轮廓为空时从 coverage 提等值线。
+    ///
+    /// 这是六算法统一出片的唯一入口——纯 coverage 型生成器（Voronoi /
+    /// Fractal / NoiseModulation / CellularAutomata）不会再让消费者拿到空集合。
+    pub fn paths(&self) -> Vec<Vec<Point>> {
+        if !self.contours.is_empty() {
+            return self.contours.clone();
+        }
+        // 治本：阈值取覆盖率均值而非硬编码 0.5——Voronoi 默认 coverage
+        // 整体偏高（站点密集），固定 0.5 会提出空等值线；均值自适应保证
+        // 任何取值域的生成器都能产出非空路径。出片尺度再降采样到 48 上限，
+        // 段数受控。全程无按算法特判。
+        let n = self.coverage.data.len().max(1);
+        let mean = (self.coverage.data.iter().map(|&v| v as f64).sum::<f64>() / n as f64) as f32;
+        let threshold = if mean > 1e-4 && mean < 0.9999 { mean } else { 0.5 };
+        crate::isolines::isolines_sampled(&self.coverage, threshold, 48)
+    }
 }
 
 // ---------------------------------------------------------------------------

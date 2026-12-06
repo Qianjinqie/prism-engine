@@ -42,6 +42,8 @@ use crate::spec::{
 // V3.4：表达层能力（G/N 系列）与帧末效果链（F1/F6/F7/G5）。
 use crate::capabilities;
 use crate::post::apply_frame_fx;
+use crate::v36;
+use prism_particles::sim::ParticleSim;
 
 // v1.5-C（ADR-18）：转场混合下沉 core 走**整数路径**——u8 域混合器 `mix_u8`、
 // 整数 Wipe 权重（分界行程扩展）、整数 Dissolve hash、整数 Push 推进量。
@@ -2420,6 +2422,47 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
     let fbm = Fbm::new(2, 2.0, 0.5);
     let seed: u64 = 0x9E37_79B1;
 
+    // V3.6 · F10：粒子 sim 在帧循环外建一次，逐帧 step（同种子两遍逐位一致）。
+    // 与 spec.tracks 下标一一对应，seek 等价由 ParticleSim 自身保证。
+    let mut particle_sims: Vec<Option<ParticleSim>> = spec
+        .tracks
+        .iter()
+        .map(|tr| match tr {
+            Track::ParticleField(pf) => Some(v36::make_sim(pf, 1.0 / fps as f32)),
+            _ => None,
+        })
+        .collect();
+
+    // V3.6 · F11：生成场只生成一次，逐帧只推进 draw-on 进度（确定性不变）。
+    let gen_paths_cache: Vec<Option<Vec<Vec<[f32; 2]>>>> = spec
+        .tracks
+        .iter()
+        .map(|tr| match tr {
+            Track::GenArt(g) => Some(v36::gen_paths(g)),
+            _ => None,
+        })
+        .collect();
+
+    // V3.6 · N25：自定义字体回退链在渲染前建一次（按轨索引）；旧字体走原链。
+    let custom_sets: Vec<Option<prism_text::FontSet>> = spec
+        .tracks
+        .iter()
+        .map(|tr| {
+            let kind = match tr {
+                Track::Kinetic(k) => Some(k.font),
+                Track::Static(s) => Some(s.font),
+                Track::Typewriter(t) => Some(t.font),
+                Track::Counter(c) => Some(c.font),
+                Track::Sticky(s) => Some(s.font),
+                _ => None,
+            };
+            match kind {
+                Some(FontKind::Custom(spec)) => Some(v36::custom_font_set(spec)),
+                _ => None,
+            }
+        })
+        .collect();
+
     // 帧循环被收进 API 内部。
     for fi in 0..frame_count {
         let t = fi as f32 / fps as f32; // 0 .. duration 秒
@@ -2447,7 +2490,21 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
             Some(eval_all(&sources, &exprs, t as f64, fi as u64))
         };
 
-        for track in &spec.tracks {
+        // V3.6 · F9：相机预设的 pose(t) 每帧求值一次，驱动真正 3D 轨的相机
+    // （Dolly 必须让 3D 物体透视变化，不能只是帧末 2D 缩放）。
+    let scene_cam_pose: Option<prism_anim::CameraPose> = spec.tracks.iter().find_map(|tr| {
+        if let Track::CameraFx(cx) = tr {
+            if let Some(m) = cx.camera_move {
+                Some(m.pose(t))
+            } else {
+                cx.dolly_zoom.map(|d| d.pose(t))
+            }
+        } else {
+            None
+        }
+    });
+
+    for (track_index, track) in spec.tracks.iter().enumerate() {
             match track {
                 Track::Kinetic(k) => {
                     let env = fade_factor(t, k.at, k.in_sec, k.out_sec, k.out_at, spec.duration);
@@ -2457,6 +2514,10 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     let (font, text_set) = match k.font {
                         FontKind::Bold => (&bold, &bold_text_set),
                         FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Custom(_) => (
+                            &regular,
+                            custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
+                        ),
                     };
                     draw_kinetic(
                         &mut fbuf, text_set, font, &k.content, k.size, k.color,
@@ -2473,6 +2534,10 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     let (font, text_set) = match s.font {
                         FontKind::Bold => (&bold, &bold_text_set),
                         FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Custom(_) => (
+                            &regular,
+                            custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
+                        ),
                     };
                     let mut col = s.color;
                     col[3] *= env;
@@ -2490,6 +2555,10 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     let (font, text_set) = match tw.font {
                         FontKind::Bold => (&bold, &bold_text_set),
                         FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Custom(_) => (
+                            &regular,
+                            custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
+                        ),
                     };
                     draw_typewriter(
                         &mut fbuf,
@@ -2600,6 +2669,10 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     let (font, text_set) = match c.font {
                         FontKind::Bold => (&bold, &bold_text_set),
                         FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Custom(_) => (
+                            &regular,
+                            custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
+                        ),
                     };
                     let center_x = c.center_x.unwrap_or(w as f32 * 0.5);
                     draw_counter(&mut fbuf, c, t, env, font, text_set, center_x, &mut cache);
@@ -2680,6 +2753,94 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     capabilities::draw_history(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
                 }
                 Track::MatchCut(x) => capabilities::draw_match_cut(&mut fbuf, x, t),
+                // ---- V3.6 新能力（讲画共轴：新轨一律用解析后的 Absolute 秒数）----
+                Track::Trail(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    v36::draw_trail(&mut fbuf, x, t, env);
+                }
+                Track::Code(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    v36::draw_code(&mut fbuf, x, &regular_text_set, &regular, &mut cache, env, None);
+                }
+                Track::Sticky(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let fallback = match x.font {
+                        FontKind::Custom(_) => custom_sets[track_index].as_ref(),
+                        _ => None,
+                    };
+                    let owned;
+                    let set = match fallback {
+                        Some(s) => s,
+                        None => {
+                            owned = v36::font_set_for(x.font);
+                            &owned
+                        }
+                    };
+                    v36::draw_sticky(&mut fbuf, x, env, set, &regular, &mut cache);
+                }
+                Track::Scale(x) => {
+                    let env = fade_factor(
+                        t, x.at.as_seconds().unwrap_or(0.0), 0.2, 0.0, None, spec.duration,
+                    );
+                    v36::draw_scale(&mut fbuf, x, t, env, &mut memo);
+                }
+                Track::Gauge(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    v36::draw_gauge(&mut fbuf, x, env);
+                }
+                Track::Board3D(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    v36::draw_board(&mut fbuf, x, env);
+                }
+                Track::DualViewport(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let value = eval_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.scalar(x.shared_param))
+                        .unwrap_or(0.0);
+                    v36::draw_dual_viewport(
+                        &mut fbuf, x, value, env, &regular_text_set, &regular, &mut cache,
+                    );
+                }
+                Track::Scene3D(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    // F9 pose → 3D 相机：保留原视口，只覆写 eye/target/fov。
+                    let pose_view = scene_cam_pose.map(|pose| {
+                        let mut v = x.view;
+                        v.eye = (pose.eye.x as f64, pose.eye.y as f64, pose.eye.z as f64);
+                        v.target = (
+                            pose.look_at.x as f64,
+                            pose.look_at.y as f64,
+                            pose.look_at.z as f64,
+                        );
+                        v.fov = (pose.fov_deg as f64) * std::f64::consts::PI / 180.0;
+                        v
+                    });
+                    v36::draw_scene3d(&mut fbuf, x, pose_view.as_ref(), env);
+                }
+                Track::ParticleField(x) => {
+                    let at = x.at.as_seconds().unwrap_or(0.0);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    if let Some(sim) = particle_sims[track_index].as_mut() {
+                        sim.step();
+                        v36::draw_particles(&mut fbuf, x, sim, env);
+                    }
+                }
+                Track::GenArt(x) => {
+                    let env = fade_factor(
+                        t, x.at.as_seconds().unwrap_or(0.0), 0.2, 0.0, None, spec.duration,
+                    );
+                    if let Some(ref paths) = gen_paths_cache[track_index] {
+                        v36::draw_genart_cached(&mut fbuf, x, t, env, paths);
+                    }
+                }
                 // 帧级轨道（CameraFx / PostFx / TextureBg / Grade）在逐轨循环之后统一应用。
                 Track::CameraFx(_) | Track::PostFx(_) | Track::TextureBg(_) | Track::Grade(_) => {}
             }

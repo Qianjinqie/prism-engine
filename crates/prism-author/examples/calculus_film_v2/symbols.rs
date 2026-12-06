@@ -747,6 +747,9 @@ fn font_for<'a>(kind: &FontKind, bold: &'a Font<'a>, regular: &'a Font<'a>) -> &
     match kind {
         FontKind::Bold => bold,
         FontKind::Regular => regular,
+        // V3.6：自定义字体的字形在 author 渲染层走 FontSet 回退链；本 helper
+        // 只做宽度测量，用正体度量兜底（不静默 tofu，也不影响旧 example 像素）。
+        FontKind::Custom(_) => regular,
     }
 }
 

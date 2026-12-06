@@ -68,8 +68,10 @@ pub use distribution::{
 // ---------------------------------------------------------------------------
 
 pub mod fbuf;
+pub mod raster_target;
 
 pub use fbuf::{f16_to_f32, f32_to_f16, Fbuf16F};
+pub use raster_target::RasterTarget;
 
 // ---------------------------------------------------------------------------
 // 场景与材质互操作（USD `.usda` / `.usdc` / USDZ 解析 + MaterialX → 特解参数包）

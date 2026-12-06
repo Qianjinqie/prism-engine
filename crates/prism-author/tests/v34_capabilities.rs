@@ -260,7 +260,7 @@ fn v34_deterministic_and_camera_parameter_sensitive() {
         }),
         Track::CameraFx(CameraFxTrack {
             rotation_deg: 3.0, pivot: None, follow: None, shake: 1.0, seed: 11,
-            at: TimeRef::at(0.0), in_sec: 0.0,
+            at: TimeRef::at(0.0), in_sec: 0.0, camera_move: None, dolly_zoom: None,
         }),
     ]);
     assert_eq!(frames(&spec), frames(&spec), "同 spec 两跑必须逐字节一致");

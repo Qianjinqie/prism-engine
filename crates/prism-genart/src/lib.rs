@@ -25,7 +25,10 @@
 pub mod chart;
 pub mod draw_on;
 pub mod generators;
+pub mod isolines;
 pub mod nodes;
+
+pub use isolines::isolines;
 
 pub use chart::{ChartKind, ChartSpec};
 pub use draw_on::{draw_on, draw_on_path, progress_contours};

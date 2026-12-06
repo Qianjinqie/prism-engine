@@ -37,6 +37,7 @@ pub mod lod;
 pub mod mesh_sdf;
 pub mod obj;
 pub mod primitive;
+pub mod procedural;
 pub mod quartic;
 pub mod sdf;
 pub mod subdiv;

@@ -152,6 +152,17 @@ fn track_type_rank(t: &Track) -> u8 {
         Track::PostFx(_) => 26,
         Track::TextureBg(_) => 27,
         Track::Grade(_) => 28,
+        // V3.6 新能力：排在旧轨之后，绘制顺序稳定。
+        Track::Trail(_) => 29,
+        Track::Code(_) => 30,
+        Track::Sticky(_) => 31,
+        Track::Scale(_) => 32,
+        Track::Gauge(_) => 33,
+        Track::Board3D(_) => 34,
+        Track::DualViewport(_) => 35,
+        Track::Scene3D(_) => 36,
+        Track::ParticleField(_) => 37,
+        Track::GenArt(_) => 38,
     }
 }
 
@@ -186,6 +197,16 @@ fn track_at(t: &Track) -> f32 {
         Track::PostFx(x) => x.at.as_seconds().unwrap_or(0.0),
         Track::TextureBg(x) => x.at.as_seconds().unwrap_or(0.0),
         Track::Grade(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Trail(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Code(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Sticky(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Scale(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Gauge(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Board3D(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::DualViewport(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::Scene3D(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::ParticleField(x) => x.at.as_seconds().unwrap_or(0.0),
+        Track::GenArt(x) => x.at.as_seconds().unwrap_or(0.0),
     }
 }
 

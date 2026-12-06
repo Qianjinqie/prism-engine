@@ -9,11 +9,19 @@ use crate::eval::EvalContext;
 use crate::render3d::ZBuffer;
 
 pub mod axes;
+pub mod board3d;
 pub mod complex_plane;
+pub mod gauge;
+pub mod scale_ruler;
 pub mod surface3d;
 pub mod table;
 pub mod text;
 pub mod ticks;
+
+// V3.6 · N26/N27/N28：新图元组件（沿用既有 Fbuf16F + Viewport + 深度排序接口）。
+pub use board3d::{binding_table, cell_quad, draw_board3d, Board3DSpec, PieceInstance};
+pub use gauge::{arc_points, draw_gauge, needle_tip, GaugeSpec};
+pub use scale_ruler::{draw_scale_ruler, scale_state, ScaleRulerSpec, ScaleState, UnitKind};
 
 pub use axes::{Axes, AxisScale};
 pub use complex_plane::ComplexPlane;
