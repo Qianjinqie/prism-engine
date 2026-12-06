@@ -24,11 +24,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/tests-4760%20passed-brightgreen.svg" alt="Tests">
-  <img src="https://img.shields.io/badge/backends-CPU%20%2B%20Vulkan-lightgrey.svg" alt="Backends">
-  <img src="https://img.shields.io/badge/crates-29-blue.svg" alt="Crates">
+  <img src="https://img.shields.io/badge/tests-all%20passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/crates-30-blue.svg" alt="Crates">
   <img src="https://img.shields.io/badge/distribution-single--file%20TXT-lightgrey.svg" alt="Distribution">
-  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.1.2-blue.svg" alt="Release"></a>
+  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-rc1-blue.svg" alt="Release"></a>
 </p>
 
 <p align="center">
@@ -40,7 +39,7 @@
 </p>
 
 <p align="center">
-  <sub><b>811</b> ファイル · <b>29</b> crate · <b>35.4 万</b> 行の Rust · <b>4760</b> テスト · <b>22.7 MB</b> の単一ファイル</sub>
+  <sub><b>870</b> ファイル · <b>30</b> crate · <b>37.6 万</b> 行の Rust · <b>5016</b> テスト · <b>22.9 MB</b> の単一ファイル</sub>
 </p>
 
 <!-- TOC-START -->
@@ -86,23 +85,23 @@ Rust で書かれたプロシージャル・メディアエンジン。入力は
 
 ```bash
 # 1. 単一ファイルのソースパッケージを取得し、SHA-256 を検証
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/prism-engine-v3.1.2-source.txt
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/SHA256SUMS.txt
-grep 'v3.1.2' SHA256SUMS.txt | sha256sum -c -
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/prism-engine-v3.5.0-rc1-source.txt
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/SHA256SUMS.txt
+grep 'v3.5.0-rc1' SHA256SUMS.txt | sha256sum -c -
 
 # 2. パッケージに埋め込まれた展開スクリプトを取り出す（Node 18+ のみ、npm install 不要）
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
-  prism-engine-v3.1.2-source.txt > unpack.cjs
-node unpack.cjs                    # 789 ファイルを復元
+  prism-engine-v3.5.0-rc1-source.txt > unpack.cjs
+node unpack.cjs                    # ソースツリーを復元
 
 # 3. ビルドして全テストを実行
-cargo test --workspace --release     # 4760 passed / 0 failed
+cargo test --workspace --release     # 5016 passed / 0 failed
 
 # 4. 何も書かずに、まず映像を出す
 cargo run -p prism-app --release     # 内蔵デモシーン
 ```
 
-展開後は通常の Cargo workspace（`src/` 以下に 29 crate）で、以降の `cargo` コマンドは普通の Rust プロジェクトと同じです。初回ビルドには数分かかります。
+展開後は通常の Cargo workspace（`src/` 以下に各 crate）で、以降の `cargo` コマンドは普通の Rust プロジェクトと同じです。初回ビルドには数分かかります。
 
 <a id="one-scene"></a>
 ## 一つのショットを、一つのテキストで
@@ -229,29 +228,18 @@ let color = render_pixel(&scene, &cam, &ctx, (640, 360), (1280, 720), &params);
 | --- | --- | --- |
 | **Vulkan** | 実際に動作 | compute + レイトレーシングの二系統。Mesa lavapipe のソフトウェア ICD で GPU なしでも検証可能。`render_scene` の出力は CPU 参照と**バイト単位で 0 差**。`is_available()` は compute ∧ render の二重セルフチェック |
 | **Metal** | コード準備済み（独立した Metal バックエンドなし、未点灯）、実機未検証 | 同型移植は完了（歴史資産）、`is_available()` は常に false |
-| **WebGPU** | コード準備済み（T1/T2/T3 緑）、対応範囲は引き続き Chrome/Edge のみ；T3 はモバイル端末 2 台（Galaxy S10 + HONOR X40、同一 wasm バイト）で 19/19 全件パス（いずれも Chrome/Edge ブランドではなく、ブランド項目は未験） | 実現可能性の評価は完了（移植量 4〜6 人日）、描画経路は T03 で着陸；実機 19/19（ブラウザ環境 4 つ / 端末 2 台） |
+| **WebGPU** | コード準備済み（T1/T2/T3 緑）、対応範囲は引き続き Chrome/Edge のみ；T3 はモバイル端末 2 台（同一 wasm バイト）で 19/19 全件パス（いずれも Chrome/Edge ブランドではなく、ブランド項目は未験） | 実現可能性の評価は完了（移植量 4〜6 人日）、描画経路は T03 で着陸；実機 19/19（ブラウザ環境 4 つ / 端末 2 台） |
 
 <a id="engineering"></a>
-## エンジニアリング上の事実
+## エンジニアリングの事実
 
-三つの制約と、それぞれのコスト：
+道すがら身についた習慣であり、綱領ではない：
 
-| 制約 | 実現方法 | コスト |
-| --- | --- | --- |
-| サードパーティコードへの依存ゼロ | 実行時 110 + テスト 20 の依存はすべてリポジトリ内の `path` 依存；`build.rs` なし、ネイティブリンクなし、ビルド時にネットワークなし | あらゆるフォーマット、アルゴリズム、フォント、コーデックをここで書く必要がある |
-| バイト単位の決定性 | 固定小数点 IDCT、固定サンプリング列、四次元設定ハッシュ；同一入力ならプラットフォーム間で同一 | 浮動小数点の高速経路を捨て、ハッシュマップの反復順序に依存できない |
-| 単一ファイル配布 | 29 crate・789 ファイルを 22.1 MB の UTF-8 テキスト一つにまとめ、`node unpack.cjs` で復元 | GitHub 上でソースを直接眺める便利を捨てる |
+- **サードパーティコードなし**：実行時もテストも依存はすべてリポジトリ内の `path` 依存。`build.rs` なし、ネイティブリンクなし、ビルド時にネットワークなし。理由は単純で、入れたくなかったから。代わりに、形式・アルゴリズム・フォント・コーデックはすべてここで書く。
+- **ビット単位で決定的な出力**：固定小数点 IDCT、固定サンプリング列、四次元の設定ハッシュ。同じ入力ならどのプラットフォームでも同じビット。レンダリングのついでに決めたことで、追加の目標ではない。
+- **単一ファイル配布**：全ソースを一つの UTF-8 テキストにまとめ、`node unpack.cjs` で復元する。アップロードもダウンロードも一ファイルで済むと楽だからで、それ以上の意味はない。
 
-> ⚠️ **v2.2 配布訂正**: v2.1 単一ファイル配布（`prism-engine-v2.1-source.txt`、2026-10-27 パッケージ）には BSDF 多散乱補償の欠陥（過飽和金属の掠射角での色ずれ）が含まれていました；**v2.2 で修正済み**。v2.1 単一ファイル配布で過飽和金属をレンダリングする方は v2.2 へアップグレードしてください。
-
-### 決定性はどう検証されるか
-
-四層、パラメータからバイトまで：
-
-1. **署名閉包**：ノードグラフ、キャッシュキー、スナップショットキー、フレーム署名を四次元設定ハッシュに統一。パラメータが変わればキーも必ず変わり、誤再利用が起きない。反復ノードのキーは `(ε, n)`、ストリームノードはフレーム番号を含み、`None` では旧挙動へバイト単位で退化する。
-2. **バイト不動点**：USD はエクスポート→インポート→エクスポートがバイト一致；WAV 16/24/32 bit の往復が一致；EXR は公式 OpenEXR とビットストリーム同士で突き合わせる。
-3. **パッケージングの決定性**：同じソースを二度パッケージすると SHA-256 が一致；展開の往復で全ファイルをバイト単位で比較する。
-4. **テストを判定基準にする**：4760 件のテストの多くが黄金値を固定（許容差は 1e-2 から 1e-6 へ、実測残差 4.53e-7）；形状の忠実さは「だいたい合っている」ではなく Hausdorff 距離で上限を決める。
+決定性の検証：署名の閉包（パラメータを変えればキャッシュキーが必ず変わる）、バイトの不動点（USD / WAV の往復、EXR を公式 OpenEXR とビットストリーム比較）、パッケージの往復（二回打包して同じ SHA-256、展開時に全バイト比較）、テストの黄金値（許容差 1e-6、実測残差 4.53e-7）。
 
 <a id="architecture"></a>
 ## アーキテクチャ
@@ -266,15 +254,15 @@ flowchart LR
     AU --> OUT
 ```
 
-29 crate を責務ごとに：
+30 crate を責務ごとに：
 
 | 分類 | crate |
 | --- | --- |
 | コア | `prism-core` · `prism-math` · `prism-bytes` · `prism-geometry` · `prism-noise` |
 | メディア I/O | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
-| レンダリング | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` |
+| レンダリング | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` |
 | アニメーション / 生成 | `prism-anim` · `prism-genart` · `prism-aesthetic` · `prism-physics` |
-| テキスト / UI | `prism-text` · `prism-rt` · `prism-app` |
+| テキスト / UI | `prism-text` · `prism-code` · `prism-rt` · `prism-app` |
 | 応用 | `prism-ai` · `prism-dsl` · `prism-infra` · `prism-author` |
 | サイドカー（feature gate） | `prism-ffi-hwenc` |
 
@@ -282,7 +270,7 @@ flowchart LR
 
 | パス | 内容 |
 | --- | --- |
-| `src/` | 29 crate のソース（リポジトリ内では `crates/`、配布時に再構成） |
+| `src/` | 30 crate のソース（リポジトリ内では `crates/`、配布時に再構成） |
 | パッケージ内 `Compliance/` | 依存ゼロ検証、第三者声明、アセット登録 |
 | `开发者指南.md` | 自己完結の開発者ガイド：導入 / アーキテクチャ / 数学カーネル / ゲート / 拡張 |
 | `tools/` | ゲートとパッケージのスクリプト |
@@ -295,7 +283,7 @@ flowchart LR
 ## ビルド・テスト・ゲート
 
 ```bash
-cargo test --workspace --release      # 4760 passed / 0 failed / 0 ignored
+cargo test --workspace --release      # 5016 passed / 0 failed / 0 ignored
 cargo xtest                           # 同等のエイリアス
 cargo test -p prism-core --release    # 単一 crate のスモークテスト
 
@@ -306,8 +294,8 @@ node tools/compliance_check.mjs --self-test  # 反証：落ちることを確認
 node tools/pack_source_txt.mjs --verify      # パッケージと展開の往復をバイト単位で検証
 ```
 
-- 全量：**4760 passed / 0 failed / 0 ignored**、239 のテスト区間、全コア並列で 110 秒（release）。
-- CI は六つのジョブ：幽霊書き込み防御、ビルド + 全テスト、wasm32 ビルド、WGSL 静的検査、公式 OpenEXR とのビットストリーム相互検証、Node ホストのクロスチェック。
+- 全量：**5016 passed / 0 failed / 0 ignored**、262 のテスト区間、全コア並列（release）。
+- CI は七つのジョブ：幽霊書き込み防御、ビルド + 全テスト、wasm32 ビルド、WGSL 静的検査、公式 OpenEXR とのビットストリーム相互検証、Node ホストのクロスチェック、パッケージサイズ + 初回フレーム傾向。
 - 衛生スキャンには依然ヒットが残ります。配布物のドキュメント層はクリア済みで、残りはソースコメントと配布対象外のリポジトリ内ファイルです。スクリプトの存在は、残存を**見える形で一件ずつ片付ける**ためであり、きれいなふりをするためではありません。
 
 ### 偽グリーン防止ゲート
@@ -335,7 +323,7 @@ node tools/pack_source_txt.mjs --verify      # パッケージと展開の往復
 
 サードパーティコード依存はゼロで、自己点検で検証しています：
 
-- **C1 サードパーティコード依存ゼロ**：130 の依存（実行時 110 + テスト 20）はすべてリポジトリ内の `path` 依存。`build.rs` なし、ネイティブリンク指令なし。`Cargo.lock` はリポジトリ内 29 パッケージを固定。
+- **C1 サードパーティコード依存ゼロ**：実行時とテストの依存はすべてリポジトリ内の `path` 依存。`build.rs` なし、ネイティブリンク指令なし。`Cargo.lock` はリポジトリ内パッケージのみ。
 - **C2 アセット登録の完備**：5 件のアセットの主表項目が揃っています。フォントは SIL OFL 1.1 で配布し、ライセンス全文を `src/prism-text/font_data/LICENSE` に同梱。
 - **C3 第三者帰属表示**：`Compliance/THIRD-PARTY-NOTICES.md` が「データ資産 ≠ コード依存」を明確に区別。
 
