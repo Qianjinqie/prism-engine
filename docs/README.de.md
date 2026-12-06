@@ -24,11 +24,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/tests-4760%20passed-brightgreen.svg" alt="Tests">
-  <img src="https://img.shields.io/badge/backends-CPU%20%2B%20Vulkan-lightgrey.svg" alt="Backends">
-  <img src="https://img.shields.io/badge/crates-29-blue.svg" alt="Crates">
+  <img src="https://img.shields.io/badge/tests-all%20passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/crates-30-blue.svg" alt="Crates">
   <img src="https://img.shields.io/badge/distribution-single--file%20TXT-lightgrey.svg" alt="Distribution">
-  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.1.2-blue.svg" alt="Release"></a>
+  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-rc1-blue.svg" alt="Release"></a>
 </p>
 
 <p align="center">
@@ -40,7 +39,7 @@
 </p>
 
 <p align="center">
-  <sub><b>811</b> Dateien · <b>29</b> Crates · <b>354.000</b> Zeilen Rust · <b>4760</b> Tests · <b>22,7 MB</b> Einzeldatei</sub>
+  <sub><b>870</b> Dateien · <b>30</b> Crates · <b>376.000</b> Zeilen Rust · <b>5016</b> Tests · <b>22,9 MB</b> Einzeldatei</sub>
 </p>
 
 <!-- TOC-START -->
@@ -86,23 +85,23 @@ Die Tabelle listet nur Fähigkeiten. Was jede davon nicht kann, steht unter [Ehr
 
 ```bash
 # 1. Einzeldatei-Paket holen und per SHA-256 prüfen
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/prism-engine-v3.1.2-source.txt
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/SHA256SUMS.txt
-grep 'v3.1.2' SHA256SUMS.txt | sha256sum -c -
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/prism-engine-v3.5.0-rc1-source.txt
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/SHA256SUMS.txt
+grep 'v3.5.0-rc1' SHA256SUMS.txt | sha256sum -c -
 
 # 2. Das eingebettete Entpack-Skript herausziehen (nur Node 18+, kein npm install)
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
-  prism-engine-v3.1.2-source.txt > unpack.cjs
-node unpack.cjs                    # stellt 789 Dateien wieder her
+  prism-engine-v3.5.0-rc1-source.txt > unpack.cjs
+node unpack.cjs                    # stellt den Quellbaum wieder her
 
 # 3. Bauen und die vollständige Testsuite ausführen
-cargo test --workspace --release     # 4760 passed / 0 failed
+cargo test --workspace --release     # 5016 passed / 0 failed
 
 # 4. Nichts schreiben, einfach rendern lassen
 cargo run -p prism-app --release     # eingebaute Demo-Szene
 ```
 
-Das Ergebnis ist ein gewöhnlicher Cargo-Workspace (29 Crates unter `src/`); alle weiteren `cargo`-Befehle funktionieren wie in jedem Rust-Projekt. Der erste Build dauert einige Minuten.
+Das Ergebnis ist ein gewöhnlicher Cargo-Workspace (`src/` enthält die Crates); alle weiteren `cargo`-Befehle funktionieren wie in jedem Rust-Projekt. Der erste Build dauert einige Minuten.
 
 <a id="one-scene"></a>
 ## Eine Einstellung, ein Text
@@ -229,29 +228,18 @@ Jeder Node-Typ der Engine ist eine **Partikulärlösung** eines Tripels aus „K
 | --- | --- | --- |
 | **Vulkan** | Läuft wirklich | Compute- und Raytracing-Pipeline; ohne GPU auf Mesas lavapipe-Software-ICD verifizierbar; `render_scene` ist **byteidentisch (0 Differenz)** zur CPU-Referenz; `is_available()` ist ein Compute-∧-Render-Selbsttest |
 | **Metal** | Code bereit (kein eigenständiges Metal-Backend, nicht aktiviert), nicht auf Hardware verifiziert | Isomorphe Portierung fertig (historisches Asset), `is_available()` immer false |
-| **WebGPU** | Code bereit (T1/T2/T3 grün), unterstützte Oberfläche weiterhin nur Chrome/Edge; T3 ist 19/19 grün auf 2 Geräten (Galaxy S10 + HONOR X40, dieselben wasm-Bytes) (keines ist eine Chrome/Edge-Marke, daher bleibt der Markenpunkt offen) | Machbarkeit bewertet (4–6 Personentage Portierung), Renderpfad in T03; 19/19 auf echten Geräten (4 Browser-Umgebungen / 2 Geräte) |
+| **WebGPU** | Code bereit (T1/T2/T3 grün), unterstützte Oberfläche weiterhin nur Chrome/Edge; T3 ist 19/19 grün auf zwei Geräten (dieselben wasm-Bytes) (keines ist eine Chrome/Edge-Marke, daher bleibt der Markenpunkt offen) | Machbarkeit bewertet (4–6 Personentage Portierung), Renderpfad in T03; 19/19 auf echten Geräten (4 Browser-Umgebungen / 2 Geräte) |
 
 <a id="engineering"></a>
-## Technische Fakten
+## Engineering-Fakten
 
-Drei Einschränkungen und was jede kostet:
+Ein paar Engineering-Gewohnheiten, nebenbei entstanden — kein Manifest:
 
-| Einschränkung | Umsetzung | Kosten |
-| --- | --- | --- |
-| Keine Fremdcode-Abhängigkeiten | Alle 110 Laufzeit- + 20 Test-Abhängigkeiten sind `path`-Abhängigkeiten im Repo; kein `build.rs`, kein natives Linken, kein Netzwerk beim Build | Jedes Format, jeder Algorithmus, jede Schrift, jeder Codec muss hier geschrieben werden |
-| Bitgenauer Determinismus | Festkomma-IDCT, feste Sampling-Sequenzen, ein vierdimensionaler Konfigurationshash; identisch über Plattformen bei identischer Eingabe | Keine schnellen Gleitkomma-Abkürzungen, keine Abhängigkeit von Hashmap-Iterationsreihenfolge |
-| Einzeldatei-Verteilung | 789 Dateien aus 29 Crates zu einem 22,1 MB großen UTF-8-Text zusammengeführt, von `node unpack.cjs` wiederhergestellt | Man verliert das direkte Durchstöbern des Quellcodes auf GitHub |
+- **Kein Fremdcode**: Laufzeit- und Testabhängigkeiten sind ausschließlich `path`-Abhängigkeiten im Repo; kein `build.rs`, keine native Linkung, kein Netzwerk beim Build. Der Grund ist einfach: wir wollten keine. Der Preis: jedes Format, jeder Algorithmus, jede Schrift und jeder Codec wird hier geschrieben.
+- **Bit-genaue Ausgabe**: Fixpunkt-IDCT, feste Sampling-Sequenzen, ein vierdimensionaler Konfigurations-Hash; gleiche Eingabe ergibt auf jeder Plattform dieselben Bits. Das kam beim Rendern mit, es war kein zusätzliches Ziel.
+- **Einzeldatei-Verteilung**: Der gesamte Quelltext wird zu einem UTF-8-Text zusammengefasst und mit `node unpack.cjs` entpackt. Nur weil Hoch- und Herunterladen einer Datei bequemer ist — sonst nichts.
 
-> ⚠️ **v2.2-Verteilungskorrektur**: die v2.1-Einzdatei-Verteilung (`prism-engine-v2.1-source.txt`, gepackt am 2026-10-27) enthielt einen BSDF-Multistreu-Kompensationsfehler (Farbversatz bei übersättigten Metallen im Streifwinkel); **in v2.2 behoben**. Nutzer, die übersättigte Metalle mit der v2.1-Einzdatei-Verteilung rendern, sollten auf v2.2 upgraden.
-
-### Wie Determinismus verifiziert wird
-
-Vier Schichten, von den Parametern bis zu den Bytes:
-
-1. **Signatur-Abschluss**: Node-Graphen, Cache-Schlüssel, Snapshot-Schlüssel und Frame-Signaturen teilen einen vierdimensionalen Konfigurationshash. Ein Parameter ändert sich ⇒ der Schlüssel muss sich ändern ⇒ keine veraltete Wiederverwendung. Iterationsknoten führen `(ε, n)` im Schlüssel, Stream-Knoten die Framenummer; `None` degradiert bitgenau zum alten Verhalten.
-2. **Byte-Fixpunkte**: USD Export→Import→Export ist byteidentisch; WAV 16/24/32 Bit Round-Trips stimmen; EXR wird Bitstrom gegen Bitstrom mit dem offiziellen OpenEXR verglichen.
-3. **Packaging-Determinismus**: zweimaliges Packen derselben Quelle ergibt identische SHA-256; der Unpack-Round-Trip vergleicht jede Datei Byte für Byte.
-4. **Tests als Kriterium**: viele der 4760 Tests fixieren Goldwerte (Toleranz von 1e-2 auf 1e-6 verschärft, gemessene Residuen 4,53e-7); Formtreue wird über Hausdorff-Abstände begrenzt statt über „sieht nah genug aus“.
+Wie Determinismus geprüft wird: Signatur-Abschluss (ändert sich ein Parameter, muss sich der Cache-Schlüssel ändern), Byte-Fixpunkte (USD-/WAV-Rundreisen, EXR-Bitstream gegen offizielles OpenEXR), Paket-Rundlauf (zweimal packen ergibt dieselbe SHA-256; Entpacken vergleicht jedes Byte), goldene Testwerte (Toleranz 1e-6, gemessene Residuen 4,53e-7).
 
 <a id="architecture"></a>
 ## Architektur
@@ -266,15 +254,15 @@ flowchart LR
     AU --> OUT
 ```
 
-29 Crates, nach Verantwortung gruppiert:
+30 Crates, nach Verantwortung gruppiert:
 
 | Gruppe | Crates |
 | --- | --- |
 | Kern | `prism-core` · `prism-math` · `prism-bytes` · `prism-geometry` · `prism-noise` |
 | Medien-I/O | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
-| Rendering | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` |
+| Rendering | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` |
 | Animation / generativ | `prism-anim` · `prism-genart` · `prism-aesthetic` · `prism-physics` |
-| Text / UI | `prism-text` · `prism-rt` · `prism-app` |
+| Text / UI | `prism-text` · `prism-code` · `prism-rt` · `prism-app` |
 | Fortgeschritten | `prism-ai` · `prism-dsl` · `prism-infra` · `prism-author` |
 | Sidecar (Feature-Gate) | `prism-ffi-hwenc` |
 
@@ -282,7 +270,7 @@ Verzeichnisstruktur nach dem Entpacken:
 
 | Pfad | Inhalt |
 | --- | --- |
-| `src/` | Quellcode der 29 Crates (im Repo `crates/`, für die Verteilung umbenannt) |
+| `src/` | Quellcode der 30 Crates (im Repo `crates/`, für die Verteilung umbenannt) |
 | im Paket `Compliance/` | Null-Abhängigkeits-Prüfung, Drittanbieter-Hinweise, Asset-Register |
 | `开发者指南.md` | Eigenständiger Entwicklerleitfaden: Einstieg / Architektur / mathematischer Kern / Gates / Erweiterung |
 | `tools/` | Gate- und Pack-Skripte |
@@ -295,7 +283,7 @@ Verzeichnisstruktur nach dem Entpacken:
 ## Bauen, testen, Gates
 
 ```bash
-cargo test --workspace --release      # 4760 passed / 0 failed / 0 ignored
+cargo test --workspace --release      # 5016 passed / 0 failed / 0 ignored
 cargo xtest                           # gleichwertiger Alias
 cargo test -p prism-core --release    # Smoke-Test einer einzelnen Crate
 
@@ -306,8 +294,8 @@ node tools/compliance_check.mjs --self-test  # Gegenprobe: muss rot werden und z
 node tools/pack_source_txt.mjs --verify      # Pack- und Entpack-Roundtrip, Byte für Byte
 ```
 
-- Vollsuite: **4760 passed / 0 failed / 0 ignored**, 239 Testabschnitte, 110 s mit allen Kernen (Release).
-- CI mit sechs Jobs: Ghost-Write-Schutz, Build + Volltests, wasm32-Build, WGSL-Statikprüfung, Bitstrom-Interop gegen offizielles OpenEXR, Node-Host-Gegenprobe.
+- Vollsuite: **5016 passed / 0 failed / 0 ignored**, 262 Testabschnitte, alle Kerne (Release).
+- CI mit sieben Jobs: Ghost-Write-Schutz, Build + Volltests, wasm32-Build, WGSL-Statikprüfung, Bitstrom-Interop gegen offizielles OpenEXR, Node-Host-Gegenprobe, Paketgröße + First-Frame-Trend.
 - Der Hygiene-Scan hat weiterhin Treffer: Die verteilte Dokumentationsebene ist sauber, der Rest steckt in Quellkommentaren und nicht verteilten Repo-Dateien. Das Skript existiert, damit Reste **sichtbar und einzeln abarbeitbar** bleiben — nicht um Sauberkeit vorzutäuschen.
 
 ### Anti-False-Green-Gates
@@ -335,7 +323,7 @@ Das sind keine „später“-Punkte. Sie werden heute ausdrücklich nicht unters
 
 Fremdcode-Abhängigkeiten sind null, selbst geprüft:
 
-- **C1 Kein Fremdcode**: Alle 130 Abhängigkeiten (110 Laufzeit + 20 Test) sind `path`-Abhängigkeiten im Repo; kein `build.rs`, keine nativen Link-Direktiven; `Cargo.lock` fixiert 29 Repo-Pakete.
+- **C1 Kein Fremdcode**: Laufzeit- und Testabhängigkeiten sind ausschließlich `path`-Abhängigkeiten im Repo; kein `build.rs`, keine nativen Link-Direktiven; `Cargo.lock` enthält nur Repo-Pakete.
 - **C2 Vollständiges Asset-Register**: Alle fünf Assets haben vollständige Haupttabellenfelder; Schriften stehen unter SIL OFL 1.1, der vollständige Lizenztext liegt bei der Schrift unter `src/prism-text/font_data/LICENSE`.
 - **C3 Drittanbieter-Hinweise**: `Compliance/THIRD-PARTY-NOTICES.md` trennt ausdrücklich „Datenassets ≠ Codeabhängigkeiten“.
 

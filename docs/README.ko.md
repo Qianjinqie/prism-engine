@@ -24,11 +24,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/tests-4760%20passed-brightgreen.svg" alt="Tests">
-  <img src="https://img.shields.io/badge/backends-CPU%20%2B%20Vulkan-lightgrey.svg" alt="Backends">
-  <img src="https://img.shields.io/badge/crates-29-blue.svg" alt="Crates">
+  <img src="https://img.shields.io/badge/tests-all%20passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/crates-30-blue.svg" alt="Crates">
   <img src="https://img.shields.io/badge/distribution-single--file%20TXT-lightgrey.svg" alt="Distribution">
-  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.1.2-blue.svg" alt="Release"></a>
+  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-rc1-blue.svg" alt="Release"></a>
 </p>
 
 <p align="center">
@@ -40,7 +39,7 @@
 </p>
 
 <p align="center">
-  <sub><b>811</b> 파일 · <b>29</b> crate · <b>35.4만</b> 줄의 Rust · <b>4760</b> 테스트 · <b>22.7 MB</b> 단일 파일</sub>
+  <sub><b>870</b> 파일 · <b>30</b> crate · <b>37.6만</b> 줄의 Rust · <b>5016</b> 테스트 · <b>22.9 MB</b> 단일 파일</sub>
 </p>
 
 <!-- TOC-START -->
@@ -86,23 +85,23 @@ Rust로 작성된 프로시저럴 미디어 엔진. 입력은 `.prism` 장면 �
 
 ```bash
 # 1. 단일 파일 소스 패키지를 받고 SHA-256 검증
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/prism-engine-v3.1.2-source.txt
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/SHA256SUMS.txt
-grep 'v3.1.2' SHA256SUMS.txt | sha256sum -c -
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/prism-engine-v3.5.0-rc1-source.txt
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/SHA256SUMS.txt
+grep 'v3.5.0-rc1' SHA256SUMS.txt | sha256sum -c -
 
 # 2. 패키지에 들어 있는 언팩 스크립트 추출 (Node 18+ 만 필요, npm install 불필요)
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
-  prism-engine-v3.1.2-source.txt > unpack.cjs
-node unpack.cjs                    # 789개 파일 복원
+  prism-engine-v3.5.0-rc1-source.txt > unpack.cjs
+node unpack.cjs                    # 소스 트리 복원
 
 # 3. 빌드하고 전체 테스트 실행
-cargo test --workspace --release     # 4760 passed / 0 failed
+cargo test --workspace --release     # 5016 passed / 0 failed
 
 # 4. 아무것도 쓰지 말고, 먼저 영상을 봅니다
 cargo run -p prism-app --release     # 내장 데모 장면
 ```
 
-복원 결과는 평범한 Cargo workspace(`src/` 아래 28개 crate)이며, 이후 `cargo` 명령은 일반 Rust 프로젝트와 같습니다. 첫 빌드에는 몇 분이 걸립니다.
+복원 결과는 평범한 Cargo workspace(`src/` 아래 각 crate)이며, 이후 `cargo` 명령은 일반 Rust 프로젝트와 같습니다. 첫 빌드에는 몇 분이 걸립니다.
 
 <a id="one-scene"></a>
 ## 한 장면을, 한 편의 텍스트로
@@ -229,29 +228,18 @@ let color = render_pixel(&scene, &cam, &ctx, (640, 360), (1280, 720), &params);
 | --- | --- | --- |
 | **Vulkan** | 실제 동작 | compute + 레이트레이싱 이중 파이프라인. Mesa lavapipe 소프트웨어 ICD에서 GPU 없이 검증 가능. `render_scene` 출력이 CPU 참조와 **바이트 단위 0 차이**. `is_available()`은 compute ∧ render 이중 자체 점검 |
 | **Metal** | 코드 준비 완료（독립 Metal 백엔드 없음, 미점등）, 실기 미검증 | 동형 이식 완료(역사 자산), `is_available()` 항상 false |
-| **WebGPU** | 코드 준비 완료（T1/T2/T3 녹색）, 지원 범위는 여전히 Chrome/Edge 만；T3 는 모바일 기기 2대(Galaxy S10 + HONOR X40, 동일 wasm 바이트)에서 19/19 전항 통과 (둘 모두 Chrome/Edge 브랜드가 아니므로 브랜드 항목은 미검증) | 타당성 평가 완료(이식량 4–6 인일), 렌더 경로는 T03 에서 착륙; 실기 19/19 (브라우저 환경 4개 / 기기 2대) |
+| **WebGPU** | 코드 준비 완료（T1/T2/T3 녹색）, 지원 범위는 여전히 Chrome/Edge 만；T3 는 모바일 기기 2대(동일 wasm 바이트)에서 19/19 전항 통과 (둘 모두 Chrome/Edge 브랜드가 아니므로 브랜드 항목은 미검증) | 타당성 평가 완료(이식량 4–6 인일), 렌더 경로는 T03 에서 착륙; 실기 19/19 (브라우저 환경 4개 / 기기 2대) |
 
 <a id="engineering"></a>
 ## 엔지니어링 사실
 
-세 가지 제약과 각각의 비용:
+지나가며 들인 습관이지 강령은 아닙니다:
 
-| 제약 | 구현 방식 | 비용 |
-| --- | --- | --- |
-| 서드파티 코드 의존 없음 | 런타임 110 + 테스트 20 의존성 전부 저장소 내 `path` 의존성; `build.rs` 없음, 네이티브 링크 없음, 빌드 시 네트워크 없음 | 모든 포맷, 알고리즘, 폰트, 코덱을 여기서 작성해야 한다 |
-| 바이트 단위 결정성 | 고정소수점 IDCT, 고정 샘플링 열, 4차원 설정 해시; 같은 입력이면 플랫폼 간 동일 | 부동소수점 고속 경로를 포기하고, 해시맵 순회 순서에 의존할 수 없다 |
-| 단일 파일 배포 | 29 crate·789 파일을 22.1 MB UTF-8 텍스트 하나로 합치고 `node unpack.cjs`로 복원 | GitHub에서 소스를 바로 훑어보는 편의를 포기한다 |
+- **서드파티 코드 없음**: 런타임과 테스트 의존성은 모두 저장소 내 `path` 의존성입니다. `build.rs` 없음, 네이티브 링크 없음, 빌드 시 네트워크 없음. 이유는 단순합니다—넣고 싶지 않았습니다. 대가는 모든 형식·알고리즘·폰트·코덱을 여기서 직접 쓰는 것.
+- **비트 단위 결정적 출력**: 고정소수점 IDCT, 고정 샘플링 시퀀스, 4차원 설정 해시. 같은 입력이면 어느 플랫폼에서든 같은 비트. 렌더링을 하다 곁들여 정한 것이지 추가 목표는 아닙니다.
+- **단일 파일 배포**: 전체 소스를 하나의 UTF-8 텍스트로 합치고 `node unpack.cjs`로 복원합니다. 업로드와 다운로드가 파일 하나로 끝나 편해서일 뿐, 그 이상은 없습니다.
 
-> ⚠️ **v2.2 배포 정정**: v2.1 단일 파일 배포(`prism-engine-v2.1-source.txt`, 2026-10-27 패키징)에는 BSDF 다중산란 보상 결함(과포화 금속의 스킴각 색 편이)이 포함되어 있었습니다; **v2.2 에서 수정됨**. v2.1 단일 파일 배포로 과포화 금속을 렌더링하는 사용자는 v2.2 로 업그레이드하세요.
-
-### 결정성은 어떻게 검증되는가
-
-네 계층, 파라미터에서 바이트까지:
-
-1. **서명 폐포**: 노드 그래프, 캐시 키, 스냅숏 키, 프레임 서명을 4차원 설정 해시로 통일. 파라미터가 바뀌면 키도 반드시 바뀌어 잘못된 재사용이 없다. 반복 노드 키에는 `(ε, n)`, 스트림 노드에는 프레임 번호가 들어가며, `None`이면 이전 동작으로 바이트 단위 퇴화한다.
-2. **바이트 고정점**: USD는 내보내기→가져오기→내보내기가 바이트 일치; WAV 16/24/32 bit 왕복이 일치; EXR은 공식 OpenEXR과 비트스트림 대 비트스트림으로 대조한다.
-3. **패키징 결정성**: 같은 소스를 두 번 패키징하면 SHA-256이 동일; 압축 해제 왕복에서 모든 파일을 바이트 단위로 비교한다.
-4. **테스트를 판정 기준으로**: 4760개 테스트 중 다수가 황금값을 고정(허용 오차 1e-2에서 1e-6으로, 실측 잔차 4.53e-7); 형상 충실도는 "대충 비슷하다"가 아니라 Hausdorff 거리로 상한을 정한다.
+결정성 검증: 서명 폐포(파라미터를 바꾸면 캐시 키가 반드시 바뀜), 바이트 고정점(USD / WAV 왕복, EXR을 공식 OpenEXR과 비트스트림 대조), 패키징 왕복(두 번 패키징해 같은 SHA-256, 압축 해제 시 모든 바이트 비교), 테스트 황금값(허용 오차 1e-6, 실측 잔차 4.53e-7).
 
 <a id="architecture"></a>
 ## 아키텍처
@@ -266,15 +254,15 @@ flowchart LR
     AU --> OUT
 ```
 
-28개 crate를 책임별로:
+30개 crate를 책임별로:
 
 | 분류 | crate |
 | --- | --- |
 | 코어 | `prism-core` · `prism-math` · `prism-bytes` · `prism-geometry` · `prism-noise` |
 | 미디어 I/O | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
-| 렌더링 | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` |
+| 렌더링 | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` |
 | 애니메이션 / 생성 | `prism-anim` · `prism-genart` · `prism-aesthetic` · `prism-physics` |
-| 텍스트 / UI | `prism-text` · `prism-rt` · `prism-app` |
+| 텍스트 / UI | `prism-text` · `prism-code` · `prism-rt` · `prism-app` |
 | 고급 | `prism-ai` · `prism-dsl` · `prism-infra` · `prism-author` |
 | 사이드카(feature gate) | `prism-ffi-hwenc` |
 
@@ -282,7 +270,7 @@ flowchart LR
 
 | 경로 | 내용 |
 | --- | --- |
-| `src/` | 28개 crate 소스(저장소에서는 `crates/`, 배포 시 재구성) |
+| `src/` | 30개 crate 소스(저장소에서는 `crates/`, 배포 시 재구성) |
 | 패키지 내 `Compliance/` | 의존성 제로 검증, 서드파티 고지, 에셋 등록 |
 | `开发者指南.md` | 자기 완결형 개발자 가이드: 시작 / 아키텍처 / 수학 커널 / 게이트 / 확장 |
 | `tools/` | 게이트와 패키징 스크립트 |
@@ -295,7 +283,7 @@ flowchart LR
 ## 빌드, 테스트, 게이트
 
 ```bash
-cargo test --workspace --release      # 4760 passed / 0 failed / 0 ignored
+cargo test --workspace --release      # 5016 passed / 0 failed / 0 ignored
 cargo xtest                           # 동등한 별칭
 cargo test -p prism-core --release    # 단일 crate 스모크 테스트
 
@@ -306,8 +294,8 @@ node tools/compliance_check.mjs --self-test  # 반증: 실패해야 하며, 판�
 node tools/pack_source_txt.mjs --verify      # 패키징과 언팩 왕복을 바이트 단위로 검증
 ```
 
-- 전체: **4760 passed / 0 failed / 0 ignored**, 239개 테스트 구간, 전 코어 병렬 110초(release).
-- CI는 여섯 job: 유령 쓰기 방어, 빌드 + 전체 테스트, wasm32 빌드, WGSL 정적 검사, 공식 OpenEXR과 비트스트림 상호 검증, Node 호스트 교차 판정.
+- 전체: **5016 passed / 0 failed / 0 ignored**, 262개 테스트 구간, 전 코어 병렬(release).
+- CI는 일곱 job: 유령 쓰기 방어, 빌드 + 전체 테스트, wasm32 빌드, WGSL 정적 검사, 공식 OpenEXR과 비트스트림 상호 검증, Node 호스트 교차 판정, 패키지 크기 + 첫 프레임 추세.
 - 위생 스캔에는 여전히 적중이 남아 있습니다. 배포 문서 층은 정리되었고, 나머지는 소스 주석과 배포 대상이 아닌 저장소 파일에 있습니다. 스크립트의 존재는 잔여물을 **보이게 두고 하나씩 정리**하기 위함이며, 깨끗한 척하기 위함이 아닙니다.
 
 ### 가짜 초록 방지 게이트
@@ -335,7 +323,7 @@ node tools/pack_source_txt.mjs --verify      # 패키징과 언팩 왕복을 바
 
 서드파티 코드 의존성은 제로이며, 자체 점검으로 검증합니다:
 
-- **C1 서드파티 코드 의존성 제로**: 130개 의존성(런타임 110 + 테스트 20)이 모두 저장소 내 `path` 의존성. `build.rs` 없음, 네이티브 링크 지시 없음. `Cargo.lock`이 저장소 내 29개 패키지를 고정.
+- **C1 서드파티 코드 의존성 제로**: 런타임과 테스트 의존성은 모두 저장소 내 `path` 의존성. `build.rs` 없음, 네이티브 링크 지시 없음. `Cargo.lock`은 저장소 내 패키지만 포함.
 - **C2 에셋 등록 완비**: 5개 에셋의 주표 항목이 모두 채워져 있습니다. 폰트는 SIL OFL 1.1로 배포하며 라이선스 전문을 `src/prism-text/font_data/LICENSE`에 동봉.
 - **C3 서드파티 귀속 고지**: `Compliance/THIRD-PARTY-NOTICES.md`가 "데이터 자산 ≠ 코드 의존성"을 명확히 구분.
 

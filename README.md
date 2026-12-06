@@ -7,7 +7,7 @@
 <h3 align="center">程序化媒体引擎</h3>
 
 <p align="center">
-  <sub>解码 · 排版 · 路径追踪 · 物理仿真 · 音频合成 · 成片编码 &nbsp;|&nbsp; 单帧 · 帧序列 · 成片 &nbsp;|&nbsp; CPU + Vulkan 双后端</sub>
+  <sub>解码 · 排版 · 路径追踪 · 物理仿真 · 音频合成 · 成片编码 &nbsp;|&nbsp; 单帧 · 帧序列 · 成片</sub>
 </p>
 
 <p align="center">
@@ -25,8 +25,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License">
   <img src="https://img.shields.io/badge/tests-all%20passed-brightgreen.svg" alt="Tests">
-  <img src="https://img.shields.io/badge/backends-CPU%20%2B%20Vulkan-lightgrey.svg" alt="Backends">
-  <img src="https://img.shields.io/badge/crates-29-blue.svg" alt="Crates">
+  <img src="https://img.shields.io/badge/crates-30-blue.svg" alt="Crates">
   <img src="https://img.shields.io/badge/distribution-single--file%20TXT-lightgrey.svg" alt="Distribution">
   <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-rc1-blue.svg" alt="Release"></a>
 </p>
@@ -40,7 +39,7 @@
 </p>
 
 <p align="center">
-  <sub><b>811</b> 个文件 &nbsp;·&nbsp; <b>29</b> 个 crate &nbsp;·&nbsp; <b>35.4 万</b> 行 Rust &nbsp;·&nbsp; <b>4760</b> 条测试 &nbsp;·&nbsp; <b>22.7 MB</b> 单文件</sub>
+  <sub><b>870</b> 个文件 &nbsp;·&nbsp; <b>30</b> 个 crate &nbsp;·&nbsp; <b>37.6 万</b> 行 Rust &nbsp;·&nbsp; <b>5016</b> 条测试 &nbsp;·&nbsp; <b>22.9 MB</b> 单文件</sub>
 </p>
 
 <!-- TOC-START -->
@@ -92,16 +91,16 @@ grep 'v3.5.0-rc1' SHA256SUMS.txt | sha256sum -c -
 # 2. 抽出包内的解包脚本（只需 Node 18+，不需要 npm install）
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
   prism-engine-v3.5.0-rc1-source.txt > unpack.cjs
-node unpack.cjs                    # 还原 789 个文件
+node unpack.cjs                    # 还原 870 个文件
 
 # 3. 编译并跑全量测试
-cargo test --workspace --release     # 4760 passed / 0 failed
+cargo test --workspace --release     # 5016 passed / 0 failed
 
 # 4. 什么都不写，先看它出片
 cargo run -p prism-app --release     # 内置演示场景
 ```
 
-解包得到的是标准 Cargo workspace（`src/` 下 29 个 crate），后续与普通 Rust 项目无异。首次编译需要几分钟。
+解包得到的是标准 Cargo workspace（`src/` 下 30 个 crate），后续与普通 Rust 项目无异。首次编译需要几分钟。
 
 > 只想要「能跑起来」的最短路径：跳过第 1、2 步，直接在发布方的完整仓库里 `cargo run -p prism-app --release`。
 
@@ -230,29 +229,18 @@ let color = render_pixel(&scene, &cam, &ctx, (640, 360), (1280, 720), &params);
 | --- | --- | --- |
 | **Vulkan** | 真实运行 | compute + 光追双管线；Mesa lavapipe 软件 ICD 上无 GPU 可验证；`render_scene` 出帧与 CPU 参考**逐字节 0 差异**；`is_available()` 是 compute ∧ render 双自检。另有 wavefront 五段式路径追踪（`render_wavefront_frame`，generate/extend/connect/shade/accumulate 五 kernel）：与 megakernel 在软件 ICD 上逐像素 0 差异，4 vs 8 弹射 PSNR 47.23 dB；产品出片路径不变，WebGPU 腿运行时未采 |
 | **Metal** | 代码就绪（不提供独立 Metal 后端，不点亮），未实机验证 | 同构移植完成（历史资产），`is_available()` 恒 false |
-| **WebGPU** | 代码就绪（T1/T2/T3 绿），对外支持面仍限 Chrome/Edge；T3 已在三星 Galaxy S10 + 荣耀 X40 2 台真机各 19/19 全项通过（同一份 wasm）（非 Chrome/Edge 品牌，品牌项待验） | 可行性评估完成（迁移量 4–6 人日），渲染路径 T03 落地；真机 19/19（4 个浏览器环境 / 2 台设备） |
+| **WebGPU** | 代码就绪（T1/T2/T3 绿），对外支持面仍限 Chrome/Edge；T3 已在 2 台真机各 19/19 全项通过（同一份 wasm）（非 Chrome/Edge 品牌，品牌项待验） | 可行性评估完成（迁移量 4–6 人日），渲染路径 T03 落地；真机 19/19（4 个浏览器环境 / 2 台设备） |
 
 <a id="engineering"></a>
 ## 工程事实
 
-三条约束及其代价：
+几条工程习惯，顺带形成，不是纲领：
 
-| 约束 | 具体做法 | 代价 |
-| --- | --- | --- |
-| 零第三方代码依赖 | 110 条运行期 + 20 条测试依赖全是仓内 `path` 依赖；无 `build.rs`、无原生链接、构建不联网 | 每种格式、每个算法、字体、编解码器全部自己写 |
-| 逐字节确定性 | 定点 IDCT、固定采样序列、四维配置哈希；同输入跨平台逐位一致 | 放弃浮点快路径，不能依赖无序容器的遍历顺序 |
-| 单文件分发 | 789 个文件、29 个 crate 合并成一个 22.1 MB 的 UTF-8 文本，`node unpack.cjs` 还原 | 放弃「在 GitHub 上直接点开看源码」的便利 |
+- **不引第三方代码依赖**：运行期与测试依赖全是仓内 `path` 依赖，无 `build.rs`、无原生链接、构建不联网。原因很简单：不想引。代价是每种格式、每个算法、字体、编解码器都得自己写。
+- **输出逐字节确定**：定点 IDCT、固定采样序列、四维配置哈希，同输入跨平台逐位一致。这是做渲染时顺手定下的，不是额外目标。
+- **单文件分发**：全部源码合并成一个 UTF-8 文本，`node unpack.cjs` 还原。只因上传、下载一个文件比较方便，没有别的考虑。
 
-> ⚠️ **v2.2 分发更正**：v2.1 单文件分发（`prism-engine-v2.1-source.txt`，打包于 2026-10-27）含 BSDF 多散射补偿缺陷（高饱和金属掠射角偏色），**v2.2 已修**。使用 v2.1 单文件分发渲染高饱和金属者请升级至 v2.2。
-
-### 确定性如何被验证
-
-四层，从参数一路管到字节：
-
-1. **签名闭包**：节点图、缓存键、快照键、帧签名统一为四维配置哈希。改一个参数 ⇒ 键必变 ⇒ 不会误复用；迭代节点的键含 `(ε, n)`，流节点的键含帧号，`None` 时逐字节退化到旧行为。
-2. **字节不动点**：USD 导出→导入→导出逐字节一致；WAV 16/24/32 bit 往返一致；EXR 与官方 OpenEXR 做跨实现比特流对拍。
-3. **打包确定性**：同一份源码两次打包，SHA-256 完全一致；解包回环逐文件逐字节比对。
-4. **测试即判据**：4760 条测试里大量黄金值锁定（容差从 1e-2 收到 1e-6，实测残差 4.53e-7）；形状保真度用 Hausdorff 界，而不是「看着差不多」。
+确定性怎么验的：签名闭包（改一个参数，缓存键必变）、字节不动点（USD / WAV 往返一致，EXR 与官方 OpenEXR 跨实现对拍）、打包回环（两次打包 SHA-256 一致，解包逐文件逐字节比对）、测试黄金值（容差 1e-6，实测残差 4.53e-7）。
 
 <a id="architecture"></a>
 ## 架构
@@ -267,15 +255,15 @@ flowchart LR
     AU --> OUT
 ```
 
-29 个 crate，按职责分组：
+30 个 crate，按职责分组：
 
 | 类别 | crate |
 | --- | --- |
 | 内核 | `prism-core` · `prism-math` · `prism-bytes` · `prism-geometry` · `prism-noise` |
 | 媒体 I/O | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
-| 渲染 | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` |
+| 渲染 | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` |
 | 动画 / 生成 | `prism-anim` · `prism-genart` · `prism-aesthetic` · `prism-physics` |
-| 文本 / UI | `prism-text` · `prism-rt` · `prism-app` |
+| 文本 / UI | `prism-text` · `prism-code` · `prism-rt` · `prism-app` |
 | 高级 | `prism-ai` · `prism-dsl` · `prism-infra` · `prism-author` |
 | 旁路（feature gate） | `prism-ffi-hwenc` |
 
@@ -283,7 +271,7 @@ flowchart LR
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/` | 29 个 crate 的源码（仓库内原名 `crates/`，分发时重组） |
+| `src/` | 30 个 crate 的源码（仓库内原名 `crates/`，分发时重组） |
 | 包内 `Compliance/` | 零依赖核验、第三方声明、资产登记 |
 | `开发者指南.md` | 开发者文档：上手 / 架构 / 数学内核 / 门禁 / 扩展 |
 | `tools/` | 门禁与打包脚本 |
@@ -296,7 +284,7 @@ flowchart LR
 ## 构建、测试与门禁
 
 ```bash
-cargo test --workspace --release      # 4760 passed / 0 failed / 0 ignored
+cargo test --workspace --release      # 5016 passed / 0 failed / 0 ignored
 cargo xtest                           # 等价别名
 cargo test -p prism-core --release    # 单 crate 冒烟
 
@@ -307,8 +295,8 @@ node tools/compliance_check.mjs --self-test  # 反向自证：应判红，证明
 node tools/pack_source_txt.mjs --verify      # 打包并解包回环校验（逐文件逐字节）
 ```
 
-- 全量：**4760 passed / 0 failed / 0 ignored**，239 个测试段，全核并行 110 秒（release）。
-- CI 六个 job：幽灵写入防御、编译 + 全量测试、wasm32 构建、WGSL 静态检查、与官方 OpenEXR 跨实现对拍、Node 宿主交叉判对。
+- 全量：**5016 passed / 0 failed / 0 ignored**，262 个测试段，全核并行（release）。
+- CI 七个 job：幽灵写入防御、编译 + 全量测试、wasm32 构建、WGSL 静态检查、与官方 OpenEXR 跨实现对拍、Node 宿主交叉判对、包体与首帧趋势门禁。
 - 卫生扫描仍有存量命中：随包分发的文档层已清零，余下在源码注释与不随包分发的仓库文件中。脚本的存在是为了让残留**可见、可逐条清**，而不是假装干净。
 
 ### 反假绿门禁
@@ -336,7 +324,7 @@ node tools/pack_source_txt.mjs --verify      # 打包并解包回环校验（逐
 
 第三方代码依赖为零，经自检核验：
 
-- **C1 零第三方代码依赖**：130 条依赖（110 运行期 + 20 测试）全部为仓内 `path` 依赖；无 `build.rs`、无原生链接指令；`Cargo.lock` 锁定 29 个本仓包。
+- **C1 零第三方代码依赖**：运行期与测试依赖全部为仓内 `path` 依赖；无 `build.rs`、无原生链接指令；`Cargo.lock` 只含本仓包。
 - **C2 资产登记完备**：5 项资产主表字段齐全；字体以 SIL OFL 1.1 分发，许可证全文随字体置于 `src/prism-text/font_data/LICENSE`。
 - **C3 第三方归属声明**：`Compliance/THIRD-PARTY-NOTICES.md` 明确区分「数据资产 ≠ 代码依赖」。
 

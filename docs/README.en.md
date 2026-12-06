@@ -24,11 +24,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/tests-4760%20passed-brightgreen.svg" alt="Tests">
-  <img src="https://img.shields.io/badge/backends-CPU%20%2B%20Vulkan-lightgrey.svg" alt="Backends">
-  <img src="https://img.shields.io/badge/crates-29-blue.svg" alt="Crates">
+  <img src="https://img.shields.io/badge/tests-all%20passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/crates-30-blue.svg" alt="Crates">
   <img src="https://img.shields.io/badge/distribution-single--file%20TXT-lightgrey.svg" alt="Distribution">
-  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.1.2-blue.svg" alt="Release"></a>
+  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-rc1-blue.svg" alt="Release"></a>
 </p>
 
 <p align="center">
@@ -40,7 +39,7 @@
 </p>
 
 <p align="center">
-  <sub><b>811</b> files · <b>29</b> crates · <b>354k</b> lines of Rust · <b>4760</b> tests · <b>22.7 MB</b> single-file package</sub>
+  <sub><b>870</b> files · <b>30</b> crates · <b>376k</b> lines of Rust · <b>5016</b> tests · <b>22.9 MB</b> single-file package</sub>
 </p>
 
 <!-- TOC-START -->
@@ -86,23 +85,23 @@ The table lists capabilities only. What each one cannot do is in [Honest boundar
 
 ```bash
 # 1. Fetch the single-file source package and verify it
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/prism-engine-v3.1.2-source.txt
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.1.2/SHA256SUMS.txt
-grep 'v3.1.2' SHA256SUMS.txt | sha256sum -c -
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/prism-engine-v3.5.0-rc1-source.txt
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/SHA256SUMS.txt
+grep 'v3.5.0-rc1' SHA256SUMS.txt | sha256sum -c -
 
 # 2. Extract the unpack script embedded in the package (Node 18+ only, no npm install)
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
-  prism-engine-v3.1.2-source.txt > unpack.cjs
-node unpack.cjs                    # restores 789 files
+  prism-engine-v3.5.0-rc1-source.txt > unpack.cjs
+node unpack.cjs                    # restores the source tree
 
 # 3. Build and run the full test suite
-cargo test --workspace --release     # 4760 passed / 0 failed
+cargo test --workspace --release     # 5016 passed / 0 failed
 
 # 4. Write nothing, just watch it render
 cargo run -p prism-app --release     # built-in demo scene
 ```
 
-What you get is an ordinary Cargo workspace (29 crates under `src/`); every `cargo` command behaves as usual. The first build takes a few minutes.
+What you get is an ordinary Cargo workspace (`src/` holds the crates); every `cargo` command behaves as usual. The first build takes a few minutes.
 
 <a id="one-scene"></a>
 ## One shot, one text file
@@ -229,29 +228,18 @@ Every node type in the engine is a **particular solution** of a "kernel + lattic
 | --- | --- | --- |
 | **Vulkan** | Really runs | Compute + ray-tracing pipelines; verifiable without a GPU on Mesa's lavapipe software ICD; `render_scene` output is **bit-identical (0 difference)** to the CPU reference; `is_available()` is a compute ∧ render self-check |
 | **Metal** | Code-ready (no standalone Metal backend, not lit), not verified on hardware | Isomorphic port complete (historical asset), `is_available()` always false |
-| **WebGPU** | Code-ready (T1/T2/T3 green), supported surface still Chrome/Edge only; T3 is 19/19 green on 2 devices (Galaxy S10 + HONOR X40, same wasm bytes) (neither is a Chrome/Edge brand, so the brand item stays pending) | Feasibility assessment done (4–6 person-days of porting), render path lands in T03; 19/19 on real devices (4 browser environments / 2 devices) |
+| **WebGPU** | Code-ready (T1/T2/T3 green), supported surface still Chrome/Edge only; T3 is 19/19 green on two devices (same wasm bytes) (neither is a Chrome/Edge brand, so the brand item stays pending) | Feasibility assessment done (4–6 person-days of porting), render path lands in T03; 19/19 on real devices (4 browser environments / 2 devices) |
 
 <a id="engineering"></a>
 ## Engineering facts
 
-Three constraints, and what each costs:
+A few engineering habits, picked up along the way — not a manifesto:
 
-| Constraint | How it is enforced | What it costs |
-| --- | --- | --- |
-| Zero third-party code | All 110 runtime + 20 test dependencies are in-repo `path` dependencies; no `build.rs`, no native linking, no network at build time | Every format, algorithm, font, and codec has to be written here |
-| Bit-for-bit determinism | Fixed-point IDCT, fixed sampling sequences, a four-dimensional configuration hash; identical across platforms for identical input | No fast floating-point shortcuts, no reliance on hash-map iteration order |
-| Single-file distribution | 789 files across 29 crates merged into one 22.1 MB UTF-8 text, restored by `node unpack.cjs` | You give up browsing the source directly on GitHub |
+- **No third-party code**: runtime and test dependencies are all in-repo `path` dependencies; no `build.rs`, no native linking, no network at build time. The reason is simple: we didn't want any. The cost is that every format, algorithm, font, and codec is written here.
+- **Bit-for-bit deterministic output**: fixed-point IDCT, fixed sampling sequences, a four-dimensional configuration hash; identical input gives identical bits on every platform. This came along with rendering; it was not an extra goal.
+- **Single-file distribution**: all source is merged into one UTF-8 text and restored with `node unpack.cjs`. Only because uploading and downloading one file is convenient — nothing more.
 
-> ⚠️ **v2.2 distribution correction**: the v2.1 single-file distribution (`prism-engine-v2.1-source.txt`, packaged 2026-10-27) contained a BSDF multi-scatter compensation defect (oversaturated-metal grazing-angle color shift); **fixed in v2.2**. Users rendering oversaturated metals with the v2.1 single-file distribution should upgrade to v2.2.
-
-### How determinism is verified
-
-Four layers, from parameters all the way down to bytes:
-
-1. **Signature closure**: node graphs, cache keys, snapshot keys, and frame signatures share one four-dimensional configuration hash. Change one parameter ⇒ the key must change ⇒ no stale reuse. Iteration nodes include `(ε, n)` in their key; stream nodes include the frame number; `None` degrades bit-for-bit to the old behavior.
-2. **Byte fixed points**: USD export→import→export is byte-identical; WAV 16/24/32-bit round-trips match; EXR is compared bitstream-to-bitstream against the official OpenEXR.
-3. **Packaging determinism**: packing the same source twice yields an identical SHA-256; the unpack round-trip compares every file byte by byte.
-4. **Tests as the criterion**: many of the 4760 tests lock golden values (tolerance tightened from 1e-2 to 1e-6, measured residual 4.53e-7); shape fidelity is bounded by Hausdorff distance rather than "looks close enough".
+How determinism is checked: signature closure (change one parameter, the cache key must change), byte fixed points (USD / WAV round-trips, EXR bitstream compared against official OpenEXR), packaging round-trip (packing twice gives the same SHA-256; unpack compares every byte), golden test values (tolerance 1e-6, measured residual 4.53e-7).
 
 <a id="architecture"></a>
 ## Architecture
@@ -266,15 +254,15 @@ flowchart LR
     AU --> OUT
 ```
 
-29 crates, grouped by responsibility:
+30 crates, grouped by responsibility:
 
 | Group | Crates |
 | --- | --- |
 | Core | `prism-core` · `prism-math` · `prism-bytes` · `prism-geometry` · `prism-noise` |
 | Media I/O | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
-| Rendering | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` |
+| Rendering | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` |
 | Animation / generative | `prism-anim` · `prism-genart` · `prism-aesthetic` · `prism-physics` |
-| Text / UI | `prism-text` · `prism-rt` · `prism-app` |
+| Text / UI | `prism-text` · `prism-code` · `prism-rt` · `prism-app` |
 | Advanced | `prism-ai` · `prism-dsl` · `prism-infra` · `prism-author` |
 | Sidecar (feature gate) | `prism-ffi-hwenc` |
 
@@ -282,7 +270,7 @@ Layout after unpacking:
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Source of the 29 crates (named `crates/` in the repository, reorganized for distribution) |
+| `src/` | Source of the 30 crates (named `crates/` in the repository, reorganized for distribution) |
 | in-package `Compliance/` | Zero-dependency verification, third-party notices, asset registry |
 | `开发者指南.md` | Developer guide: getting started / architecture / math kernel / gates / extension |
 | `tools/` | Gate and packaging scripts |
@@ -295,7 +283,7 @@ Layout after unpacking:
 ## Build, test, and gates
 
 ```bash
-cargo test --workspace --release      # 4760 passed / 0 failed / 0 ignored
+cargo test --workspace --release      # 5016 passed / 0 failed / 0 ignored
 cargo xtest                           # equivalent alias
 cargo test -p prism-core --release    # single-crate smoke test
 
@@ -306,8 +294,8 @@ node tools/compliance_check.mjs --self-test  # reverse proof: must fail, proving
 node tools/pack_source_txt.mjs --verify      # pack and unpack round-trip, byte by byte
 ```
 
-- Full suite: **4760 passed / 0 failed / 0 ignored**, 239 test binaries, 110 s using all cores (release).
-- CI has six jobs: ghost-write defense, build + full tests, wasm32 build, WGSL static check, bitstream interop against official OpenEXR, Node-host cross-check.
+- Full suite: **5016 passed / 0 failed / 0 ignored**, 262 test binaries, all cores (release).
+- CI has seven jobs: ghost-write defense, build + full tests, wasm32 build, WGSL static check, bitstream interop against official OpenEXR, Node-host cross-check, package size + first-frame trend.
 - The hygiene scan still has hits: the distributed documentation layer is clean, the rest sit in source comments and repository-only files. The script exists so leftovers stay **visible and fixable one by one** — not to pretend the tree is spotless.
 
 ### Anti-false-green gates
@@ -335,7 +323,7 @@ These are not "later" items. They are explicitly unsupported today. Better here 
 
 Third-party code dependencies are zero, verified by self-check:
 
-- **C1 Zero third-party code**: all 130 dependencies (110 runtime + 20 test) are in-repo `path` dependencies; no `build.rs`, no native link directives; `Cargo.lock` pins 29 in-repo packages.
+- **C1 Zero third-party code**: runtime and test dependencies are all in-repo `path` dependencies; no `build.rs`, no native link directives; `Cargo.lock` contains only in-repo packages.
 - **C2 Complete asset registry**: all five asset entries have their main-table fields; fonts are distributed under SIL OFL 1.1 with the full license text next to the font at `src/prism-text/font_data/LICENSE`.
 - **C3 Third-party notices**: `Compliance/THIRD-PARTY-NOTICES.md` explicitly separates "data assets ≠ code dependencies".
 
