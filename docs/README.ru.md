@@ -27,7 +27,7 @@
   <img src="https://img.shields.io/badge/tests-all%20passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/crates-30-blue.svg" alt="Crates">
   <img src="https://img.shields.io/badge/distribution-single--file%20TXT-lightgrey.svg" alt="Distribution">
-  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-rc1-blue.svg" alt="Release"></a>
+  <a href="https://github.com/Qianjinqie/prism-engine/releases"><img src="https://img.shields.io/badge/release-v3.5.0-blue.svg" alt="Release"></a>
 </p>
 
 <p align="center">
@@ -85,13 +85,13 @@
 
 ```bash
 # 1. Скачать пакет исходников и проверить SHA-256
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/prism-engine-v3.5.0-rc1-source.txt
-curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0-rc1/SHA256SUMS.txt
-grep 'v3.5.0-rc1' SHA256SUMS.txt | sha256sum -c -
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0/prism-engine-v3.5.0-source.txt
+curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0/SHA256SUMS.txt
+grep 'v3.5.0' SHA256SUMS.txt | sha256sum -c -
 
 # 2. Извлечь встроенный распаковщик (достаточно Node 18+, npm install не нужен)
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
-  prism-engine-v3.5.0-rc1-source.txt > unpack.cjs
+  prism-engine-v3.5.0-source.txt > unpack.cjs
 node unpack.cjs                    # восстанавливает дерево исходников
 
 # 3. Собрать и прогнать весь набор тестов
