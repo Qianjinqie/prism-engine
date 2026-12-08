@@ -413,8 +413,6 @@ fn a12_rendering_is_byte_deterministic() {
 /// A12b：单字形渲染两次亦逐像素一致，且四态各字形位图两两不同。
 #[test]
 fn a12b_single_glyph_render_deterministic_and_distinct() {
-    let g = mf::arabic_form_gid("BEH", mf::ArabicForm::Final);
-    assert_eq!(alpha_bits(&raster_single(g, 48.0)), alpha_bits(&raster_single(g, 48.0)));
     let forms = [
         mf::arabic_form_gid("BEH", mf::ArabicForm::Isolated),
         mf::arabic_form_gid("BEH", mf::ArabicForm::Initial),

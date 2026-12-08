@@ -11,9 +11,11 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 最小合法 v2 示例（与 render_cli.rs 同源）：1s @ 8fps = 8 帧，96x54，
 /// 相机环绕 + 文本淡入淡出 → 帧间必有差异（scrub 可观测）。
@@ -33,16 +35,50 @@ scene "s" {
 /// 语法错误示例（未知顶层块 → 编译失败，带行号）。
 const BAD_PRISM: &str = "this is not prism at all {{{\n";
 
-/// 测试临时目录（按用例名区分，避免并行互踩）。
-fn tmp_dir(case: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("prism_preview_test_{case}"));
-    std::fs::create_dir_all(&dir).expect("临时目录创建应成功");
-    dir
+/// 进程内自增序号（临时目录唯一化用；配合 pid + 纳秒）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 唯一临时目录（RAII）：`Drop` 递归清理——断言失败 panic 展开时也清理。
+///
+/// 名字 = `<temp_dir>/prism-preview-<case>-<pid>-<seq>-<nanos>`。原来固定为
+/// `prism_preview_test_<case>`：两轮测试重叠时，一方 `create_dir_all` + 覆盖写
+/// 会与另一方的 `min.prism` / `frame.png` / `server.stderr` 抢同一个路径。
+struct TempDir {
+    path: PathBuf,
 }
 
-/// 写临时 .prism 文件并返回路径。
-fn write_prism(case: &str, name: &str, source: &str) -> PathBuf {
-    let path = tmp_dir(case).join(name);
+impl TempDir {
+    fn create(case: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prism-preview-{case}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("临时目录创建应成功");
+        Self { path }
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// 在给定临时目录里写 .prism 文件并返回路径。
+fn write_prism(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let path = dir.join(name);
     std::fs::write(&path, source).expect("临时 .prism 写入应成功");
     path
 }
@@ -60,10 +96,9 @@ fn free_port() -> u16 {
 /// stderr **落盘**到 `server.stderr`（不丢）：全仓并行压测下服务若猝死
 /// （OOM kill / abort），连接被拒时能拿到现场的 stderr 与退出状态——
 /// 不静默原则对测试同样适用（否则一次负载抖动会伪装成"无法复现的玄学"）。
-fn spawn_server(prism_path: &PathBuf, port: u16) -> (Child, PathBuf) {
-    let stderr_path: PathBuf = tmp_dir("server").join("server.stderr");
+fn spawn_server(prism_path: &PathBuf, stderr_path: &Path, port: u16) -> Child {
     let stderr_file: std::fs::File =
-        std::fs::File::create(&stderr_path).expect("stderr 日志文件应可创建");
+        std::fs::File::create(stderr_path).expect("stderr 日志文件应可创建");
     let child = Command::new(env!("CARGO_BIN_EXE_prism-app"))
         .args([
             "preview",
@@ -75,7 +110,7 @@ fn spawn_server(prism_path: &PathBuf, port: u16) -> (Child, PathBuf) {
         .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .expect("预览服务进程应能启动");
-    (child, stderr_path)
+    child
 }
 
 /// 等待服务可连（绑定在渲染之前，故应很快；给 30s 宽松上限）。
@@ -157,8 +192,9 @@ fn is_png(bytes: &[u8]) -> bool {
 #[test]
 fn single_frame_mode_exits_zero_and_writes_nonempty_png() {
     // 用例 ④：单帧模式退出码 0 + 文件非空。
-    let prism = write_prism("single", "min.prism", MINIMAL_PRISM);
-    let out = tmp_dir("single").join("frame.png");
+    let dir = TempDir::create("single");
+    let prism = write_prism(&dir, "min.prism", MINIMAL_PRISM);
+    let out = dir.join("frame.png");
     let output = Command::new(env!("CARGO_BIN_EXE_prism-app"))
         .args([
             "preview",
@@ -183,9 +219,11 @@ fn single_frame_mode_exits_zero_and_writes_nonempty_png() {
 #[test]
 fn server_serves_frame_200_png_and_scrub_differs() {
     // 用例 ②③：起服务 → HTTP 拉帧 200 + 非空；两个时间点的帧不同。
-    let prism = write_prism("server", "min.prism", MINIMAL_PRISM);
+    let dir = TempDir::create("server");
+    let prism = write_prism(&dir, "min.prism", MINIMAL_PRISM);
     let port = free_port();
-    let (child, stderr_path) = spawn_server(&prism, port);
+    let stderr_path = dir.join("server.stderr");
+    let child = spawn_server(&prism, &stderr_path, port);
     // 确保子进程最终被回收（即使断言失败）。
     let mut guard = ChildGuard(child);
 
@@ -240,7 +278,8 @@ fn missing_file_exits_nonzero() {
 #[test]
 fn bad_syntax_exits_nonzero_with_line_info() {
     // 语法错误：退出码非 0 + stderr 含行号信息。
-    let prism = write_prism("bad", "bad.prism", BAD_PRISM);
+    let dir = TempDir::create("bad");
+    let prism = write_prism(&dir, "bad.prism", BAD_PRISM);
     let output = Command::new(env!("CARGO_BIN_EXE_prism-app"))
         .args(["preview", prism.to_str().expect("路径应可转 str"), "--frame", "0"])
         .output()

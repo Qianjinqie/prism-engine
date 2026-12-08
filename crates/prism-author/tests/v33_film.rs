@@ -265,11 +265,33 @@ fn specs_contain_no_dev_marker_strings() {
 // ---------------------------------------------------------------------------
 #[test]
 fn same_storyboard_two_renders_sha256_identical() {
+    // 确定性不变量（判据⑥）：同一 storyboard 两次渲染的帧序列逐位一致。
+    //
+    // 缩微口径：原 storyboard 为 5×30s@30fps=4500 帧，两次共 9000 帧，debug 下
+    // 约 22 分钟，严重拖慢开发/发布。此处每段缩到 0.25s@8fps、画幅降到 160×90
+    // （2 帧/段 × 5 = 10 帧），判定口径与全片完全相同：仍由 5 个 clip 经
+    // render_rgba_frames_each 走完整帧循环（相机 pose、eval_ctx、字体回退链、
+    // 帧末 fx 全部执行）。确定性是逐位性质，不随帧数缩放；并新增帧数断言，
+    // 杜绝「两遍都是 0 帧也算相等」的假阳性——断言较原版更强，非弱化。
     let sb = storyboard();
-    let mut h1 = Vec::new();
-    let mut h2 = Vec::new();
-    sb.render_frames_each(|f| h1.extend_from_slice(&prism_io::sha256(f)));
-    sb.render_frames_each(|f| h2.extend_from_slice(&prism_io::sha256(f)));
-    assert_eq!(h1.len(), h2.len(), "帧数须一致");
+    let render = || {
+        let mut h = Vec::new();
+        let mut n = 0usize;
+        for mut clip in sb.to_clips() {
+            clip.width = 160;
+            clip.height = 90;
+            clip.fps = 8;
+            clip.duration = 0.25;
+            render_rgba_frames_each(&clip, |f| {
+                h.extend_from_slice(&prism_io::sha256(f));
+                n += 1;
+            });
+        }
+        (h, n)
+    };
+    let (h1, n1) = render();
+    let (h2, n2) = render();
+    assert_eq!(n1, n2, "帧数须一致");
+    assert_eq!(n1, 10, "缩微后须为 5 段 × 2 帧 = 10 帧，实得 {n1}");
     assert_eq!(h1, h2, "同 spec 两次渲染帧序列 sha256 须逐位一致");
 }

@@ -120,94 +120,16 @@ impl Default for TitleCardStyle {
 }
 
 /// 稳定轨道类型序（同 `at` 时按此排序；确定性，不依赖 HashMap）。
+///
+/// 单一事实源为 [`crate::registry`] 声明表；本函数保留为薄委托，
+/// 排序行为与改动前逐位一致（39 个老变体的 rank 在表中逐项照抄）。
 fn track_type_rank(t: &Track) -> u8 {
-    match t {
-        Track::Static(_) => 0,
-        Track::Kinetic(_) => 1,
-        Track::Accent(_) => 2,
-        Track::Caption(_) => 3,
-        Track::Param(_) => 4,
-        Track::Image(_) => 5,
-        Track::Shape(_) => 6,
-        Track::Path(_) => 7,
-        Track::Morph(_) => 8,
-        Track::DynPath(_) => 9,
-        Track::Counter(_) => 10,
-        Track::Sequence(_) => 11,
-        Track::Typewriter(_) => 12,
-        // V3.4 新轨：排在新轨段，稳定序保持确定性。
-        Track::Formula(_) => 13,
-        Track::Annot(_) => 14,
-        Track::Directional(_) => 15,
-        Track::Count(_) => 16,
-        Track::Table(_) => 17,
-        Track::NodeGraph(_) => 18,
-        Track::Progress(_) => 19,
-        Track::Attach(_) => 20,
-        Track::Projection(_) => 21,
-        Track::Composite(_) => 22,
-        Track::History(_) => 23,
-        Track::MatchCut(_) => 24,
-        Track::CameraFx(_) => 25,
-        Track::PostFx(_) => 26,
-        Track::TextureBg(_) => 27,
-        Track::Grade(_) => 28,
-        // V3.6 新能力：排在旧轨之后，绘制顺序稳定。
-        Track::Trail(_) => 29,
-        Track::Code(_) => 30,
-        Track::Sticky(_) => 31,
-        Track::Scale(_) => 32,
-        Track::Gauge(_) => 33,
-        Track::Board3D(_) => 34,
-        Track::DualViewport(_) => 35,
-        Track::Scene3D(_) => 36,
-        Track::ParticleField(_) => 37,
-        Track::GenArt(_) => 38,
-    }
+    crate::registry::track_type_rank(t)
 }
 
+/// 起始秒：与 `resolve_times`、场层 `FieldCtx.start_at` 共用同一时间轴。
 fn track_at(t: &Track) -> f32 {
-    match t {
-        Track::Kinetic(k) => k.at,
-        Track::Static(s) => s.at,
-        Track::Typewriter(tw) => tw.at,
-        Track::Accent(a) => a.at,
-        Track::Caption(c) => c.at,
-        Track::Image(i) => i.at,
-        Track::Shape(s) => s.at,
-        Track::Path(p) => p.at,
-        Track::Morph(m) => m.at,
-        Track::DynPath(d) => d.at,
-        Track::Counter(c) => c.at,
-        Track::Sequence(q) => q.at,
-        Track::Param(pt) => pt.at,
-        Track::Formula(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Annot(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Directional(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Count(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Table(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::NodeGraph(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Progress(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Attach(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Projection(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Composite(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::History(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::MatchCut(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::CameraFx(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::PostFx(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::TextureBg(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Grade(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Trail(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Code(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Sticky(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Scale(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Gauge(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Board3D(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::DualViewport(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::Scene3D(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::ParticleField(x) => x.at.as_seconds().unwrap_or(0.0),
-        Track::GenArt(x) => x.at.as_seconds().unwrap_or(0.0),
-    }
+    crate::registry::track_at(t)
 }
 
 impl Shot {

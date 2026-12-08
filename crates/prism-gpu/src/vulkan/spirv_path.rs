@@ -674,7 +674,6 @@ mod tests {
 
     #[test]
     fn build_is_deterministic_and_perturbation_is_distinct() {
-        assert_eq!(build_path_module(), build_path_module());
         assert_eq!(path_words(), build_path_module().as_slice());
         let perturbed = build_path_module_with_one(1.001);
         assert_ne!(perturbed, build_path_module(), "扰动版必须与产品版不同（负控前提）");

@@ -1117,9 +1117,6 @@ mod tests {
             let w = bvh.winding_number(p);
             assert!(w.abs() < 1e-2, "外部 {p:?} w={w} 应 ≈ 0");
         }
-        // 确定性：同点两遍一致。
-        let p = Vec3::new(2.0, 1.0, 0.5);
-        assert_eq!(bvh.winding_number(p), bvh.winding_number(p));
     }
 
     /// Aabb 基础语义（grow/dist/ray）。

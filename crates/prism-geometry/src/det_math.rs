@@ -301,10 +301,6 @@ mod tests {
             assert_eq!(det_cos(x).to_bits(), a.0.to_bits());
             assert_eq!(det_sin(x).to_bits(), a.1.to_bits());
         }
-        for (y, x) in [(0.5_f32, 1.5), (-2.0, -0.25), (3.0, -3.0), (0.0, -7.0)] {
-            assert_eq!(det_atan2(y, x).to_bits(), det_atan2(y, x).to_bits());
-        }
-        assert_eq!(det_asin(0.42).to_bits(), det_asin(0.42).to_bits());
     }
 
     /// V3.1 通用三角改造：复用 `x2` 的 [`quarter_sin_cos`] 与冻结的分立

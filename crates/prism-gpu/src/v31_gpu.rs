@@ -175,10 +175,6 @@ mod tests {
     #[test]
     fn contours_are_deterministic_per_frame() {
         let mut r = req();
-        assert_eq!(
-            format!("{:?}", guide_contours(&r)),
-            format!("{:?}", guide_contours(&r))
-        );
         r.frame += 1;
         // 帧号变化 ⇒ 轮廓平移（引导场不是常量桩）。
         assert_ne!(

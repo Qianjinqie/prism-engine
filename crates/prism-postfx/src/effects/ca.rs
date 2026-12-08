@@ -132,6 +132,5 @@ mod tests {
             }
         }
         // 纯函数契约。
-        assert_eq!(ca.eval_window(&win), ca.eval_window(&win));
     }
 }

@@ -195,7 +195,6 @@ fn v1_finish_is_first_class_in_artifact_hash_and_trace() {
     );
     // F-8 扩链：`mix_artifact_hash` 对同一 plan 幂等、对不同 plan 可区分。
     let p: FinishPlan = FinishPlan::analytic(42, 3);
-    assert_eq!(mix_artifact_hash(7, &p), mix_artifact_hash(7, &p));
     assert_ne!(mix_artifact_hash(7, &p), mix_artifact_hash(8, &p));
 }
 

@@ -40,10 +40,8 @@ fn fnv1a_empty_anchor_and_avalanche() {
     let differing = (da ^ db).count_ones();
     assert!(differing > 16, "mix64 混洗后差异应显著，仅 {differing} 位");
     // mix64 是双射（对随机输入无碰撞在此抽样规模内）。
-    assert_eq!(mix64(0), mix64(0));
     assert_ne!(mix64(1), mix64(2));
     // derive 确定性。
-    assert_eq!(derive(12345, "salt"), derive(12345, "salt"));
     assert_ne!(derive(12345, "salt"), derive(12345, "salt2"));
 }
 

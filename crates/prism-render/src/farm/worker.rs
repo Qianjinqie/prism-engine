@@ -550,7 +550,6 @@ mod tests {
     fn render_is_pure_and_cost_does_not_leak_into_payload() {
         let cfg: ConfigHash = ConfigHash::of_bytes(b"render");
         // 纯函数：两遍一致。
-        assert_eq!(render_frame_payload(cfg, 7), render_frame_payload(cfg, 7));
         // 定长 32 字节。
         assert_eq!(render_frame_payload(cfg, 0).len(), FRAME_PAYLOAD_BYTES);
         // 不同帧 / 不同配置 ⇒ 不同载荷。

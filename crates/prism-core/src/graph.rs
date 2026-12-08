@@ -473,8 +473,6 @@ mod tests {
     #[test]
     fn reduction_shape_is_pure_function_of_n() {
         // 同 n 同树（形状唯一，工程四律 1）。
-        assert_eq!(reduction_shape(5), reduction_shape(5));
-        assert_eq!(reduction_shape(8), reduction_shape(8));
         assert_ne!(reduction_shape(5), reduction_shape(6));
 
         // n=5：层 0 成对 (0,1)(2,3)，尾 4 进位；层 1 (0,1)，尾 2 进位；层 2 (0,1)。

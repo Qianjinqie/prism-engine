@@ -6,7 +6,10 @@
 //! 负控走结构化错误且退出码 1。
 
 use std::fs;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::process::{Command, Output};
 
 const EXE: &str = env!("CARGO_BIN_EXE_prism-app");
@@ -21,12 +24,46 @@ const MTLX: &str = r#"<materialx version="1.0"><materyialgraph><material name="m
 <output name="surface" type="material"><connectfrom node="n" output="out"/></output>
 </nodegraph></material></materyialgraph></materialx>"#;
 
-/// 独立临时目录（幂等，不污染仓库）。
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("prism_v25_b4_product").join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("创建临时目录应成功");
-    dir
+/// 进程内自增序号（临时目录唯一化用；配合 pid + 纳秒）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 唯一临时目录（RAII，`Drop` 递归清理；断言失败 panic 展开时也清理）。
+///
+/// 原实现是 `temp_dir()/prism_v25_b4_product/<case>`：**prism-io 的
+/// `v25_b4_materialx_coverage.rs` 用的是同一个根目录**，而 `cargo test --workspace`
+/// 会并行跑这两个二进制 ⇒ 一方 `remove_dir_all` 会删掉另一方刚写好的文件。
+/// 前缀带 crate 名 + pid + 序号 + 纳秒即彻底隔离。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(case: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prism-app-mtlx-{case}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("创建临时目录应成功");
+        Self { path }
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 fn run(path: &str) -> Output {
@@ -38,7 +75,7 @@ fn run(path: &str) -> Output {
 
 #[test]
 fn v5_cli_prints_coverage_numbers_and_is_non_empty() {
-    let dir = temp_dir("ok");
+    let dir = TempDir::create("ok");
     let file = dir.join("material.mtlx");
     fs::write(&file, MTLX).unwrap();
     let out = run(file.to_str().unwrap());
@@ -55,7 +92,7 @@ fn v5_cli_prints_coverage_numbers_and_is_non_empty() {
 
 #[test]
 fn v5_cli_double_run_stdout_is_byte_identical() {
-    let dir = temp_dir("double");
+    let dir = TempDir::create("double");
     let file = dir.join("material.mtlx");
     fs::write(&file, MTLX).unwrap();
     let a = run(file.to_str().unwrap());
@@ -69,7 +106,7 @@ fn v5_cli_double_run_stdout_is_byte_identical() {
 
 #[test]
 fn v5_cli_negative_control_exits_one_with_structured_error() {
-    let dir = temp_dir("bad");
+    let dir = TempDir::create("bad");
     let file = dir.join("bad.mtlx");
     fs::write(&file, MTLX.replace("standard_surface", "quantum_bsdf")).unwrap();
     let out = run(file.to_str().unwrap());

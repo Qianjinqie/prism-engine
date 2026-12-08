@@ -12,7 +12,13 @@ use prism_author::{
     StaticText, Track, Transition, WipeDir,
 };
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 进程内自增序号（同一进程里并行跑的用例各领一个；配合 pid + 纳秒保证唯一）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 构造第 `idx` 支子片（64×48 @12fps 1.0s ⇒ 12 帧；三支仅文案 / 背景不同）。
 fn sub_spec(idx: usize) -> ClipSpec {
@@ -130,12 +136,48 @@ fn ffprobe_duration(path: &str) -> Option<f64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// 把字节流写到临时文件，返回路径（测试结束由 OS 回收）。
-fn write_temp(bytes: &[u8], name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(name);
-    let mut f = std::fs::File::create(&path).expect("创建临时文件失败");
-    f.write_all(bytes).expect("写入临时文件失败");
-    path
+/// 唯一命名的临时文件（RAII）：构造即写入，`Drop` 即删除（断言失败 panic 展开时也删）。
+///
+/// 名字 = `prism-concat-<stem>-<pid>-<seq>-<nanos>.<ext>`：pid 分进程、原子计数器分
+/// 同进程并行线程、纳秒兜 pid 复用；`create_new` 保证撞名时**绝不覆盖**别人的文件。
+struct TempFile {
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn create(bytes: &[u8], stem: &str, ext: &str) -> Self {
+        let dir = std::env::temp_dir();
+        for _ in 0..8 {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = dir.join(format!(
+                "prism-concat-{stem}-{}-{seq}-{nanos}.{ext}",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    f.write_all(bytes).expect("写入临时文件失败");
+                    return Self { path };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("创建临时文件 {} 失败：{e}", path.display()),
+            }
+        }
+        panic!("连续 8 次都没拿到唯一临时文件名（temp_dir = {}）", dir.display());
+    }
+
+    fn path_str(&self) -> &str {
+        self.path.to_str().expect("临时文件路径必须是合法 UTF-8")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// `render_short_concat`：产出非空 MP4（顶层 ftyp）+ 黄金确定；
@@ -172,7 +214,7 @@ fn render_short_concat_wipe_differs_from_fade() {
     // ffmpeg 交叉验证帧数（若可用）：12+12+12 - 6 - 6 = 24。
     let expected = expected_concat_frames(&specs, 0.5);
     assert_eq!(expected, 24, "预期拼接帧数应为 24");
-    if let Some(n) = ffmpeg_frame_count(&write_temp(&faded, "prism_concat_fade.mp4").to_string_lossy())
+    if let Some(n) = ffmpeg_frame_count(TempFile::create(&faded, "fade", "mp4").path_str())
     {
         assert_eq!(n as usize, expected, "ffmpeg 解码帧数必须等于预期拼接帧数");
     }
@@ -215,15 +257,15 @@ fn render_short_concat_avi_valid_and_frame_count_matches() {
     );
 
     // ffmpeg / ffprobe 交叉验证（若可用）。
-    let path = write_temp(&avi, "prism_concat_v5_test.avi");
-    let path_str = path.to_string_lossy().to_string();
-    if let Some(n) = ffmpeg_frame_count(&path_str) {
+    let tmp = TempFile::create(&avi, "v5", "avi");
+    let path_str = tmp.path_str();
+    if let Some(n) = ffmpeg_frame_count(path_str) {
         assert_eq!(
             n as usize, expected,
             "ffmpeg 解码帧数必须等于预期拼接帧数"
         );
     }
-    if let Some(d) = ffprobe_duration(&path_str) {
+    if let Some(d) = ffprobe_duration(path_str) {
         let expect_sec = expected as f64 / specs[0].fps as f64; // 24/12 = 2.0s
         assert!(
             (d - expect_sec).abs() < 0.1,

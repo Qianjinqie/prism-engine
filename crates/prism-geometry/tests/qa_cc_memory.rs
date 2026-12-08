@@ -37,6 +37,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use prism_geometry::bvh::{Bvh, Triangle};
 use prism_geometry::subdiv::catmull_clark;
 use prism_math::Vec3;
@@ -46,6 +48,20 @@ const V5C_TEST: &str = "v5c_cc_vs_mesh_build_peak";
 
 /// 基准臂网格的 X 向 cell 数（`cells_z` 由目标三角数反推：`tri = 2·cx·cz`）。
 const CELLS_X: usize = 128;
+
+/// 采样轮数**下限**（= 原口径的"四次重复取中位"，样本量只增不减）。
+const MIN_ROUNDS: usize = 4;
+
+/// 采样轮数**上限**：收敛即停，噪声大到不收敛也不许无限跑。
+const MAX_ROUNDS: usize = 10;
+
+/// 每档 `k` 的采样总预算（到达即按现有样本落锤）——**明确的终止条件**之一。
+const DEADLINE: Duration = Duration::from_secs(90);
+
+/// 收敛判据（**另一条终止条件**）：逐轮配对比值 `cc/同产物形态` 的相对极差 ≤ 2%
+/// ⇒ 中位估计已经稳到远小于被判的 10%，可以落锤。噪声更大时继续采样，
+/// 而不是"跑固定 4 次、撞上哪组读数就算哪组"。
+const RATIO_SPREAD_TOL: f64 = 0.02;
 
 /// 单位立方体 `[-1,1]³` 的 6 个四边面。
 fn cube() -> (Vec<Vec3>, Vec<u32>) {
@@ -180,7 +196,43 @@ fn run_arm(arm: &str) {
     support::report_arm(arm, tris, peak, &note);
 }
 
+/// 就地排序后取中位（偶数个取上中位，与原口径 `v[v.len()/2]` 一致）。
+fn median_u64(v: &mut Vec<u64>) -> u64 {
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// 就地排序后取中位（f64 版）。
+fn median_f64(v: &mut Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2]
+}
+
+/// 相对极差 `(max − min) / 中位`；样本不足 2 个或中位非正 ⇒ 视为"未收敛"。
+fn rel_spread(v: &[f64]) -> f64 {
+    if v.len() < 2 {
+        return f64::INFINITY;
+    }
+    let mut sorted = v.to_vec();
+    let m = median_f64(&mut sorted);
+    if !(m > 0.0) {
+        return f64::INFINITY;
+    }
+    let (lo, hi) = v
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &x| (l.min(x), h.max(x)));
+    (hi - lo) / m
+}
+
 /// **V5c：CC 构建峰值 RSS vs 同三角数三角网（同产物形态）的 `Bvh::build`（上界 +10%）。**
+///
+/// 采样窗口有**两条明确终止条件**（不靠"跑固定几次撞运气"）：
+/// ①**达标**——至少 [`MIN_ROUNDS`] 轮、且逐轮配对比值的相对极差 ≤ [`RATIO_SPREAD_TOL`]；
+/// ②**超时/上限**——[`MAX_ROUNDS`] 轮或 [`DEADLINE`] 到，按现有样本取中位落锤。
+///
+/// 判据量仍是**同一轮里** `cc` 与 `meshidx` 的峰值增量之比（单侧上界 +10%），
+/// 只是改成逐轮配对后取中位：系统负载、页复用这类扰动对两臂是**共模**的，
+/// 配对后相除能互相抵消，比"两个独立数组各取中位再相除"更抗噪。
 #[test]
 fn v5c_cc_vs_mesh_build_peak() {
     if let Ok(arm) = std::env::var(support::ARM_ENV) {
@@ -188,14 +240,20 @@ fn v5c_cc_vs_mesh_build_peak() {
         return;
     }
     let _guard = support::serialize();
-    const REPS: usize = 4;
     for k in [5u32, 6] {
         let tri = 6usize * 4usize.pow(k) * 2;
         let cz = tri / (2 * CELLS_X);
+        // 判据只在 k = 6 上落锤：k=5 的窗口只有 ~1.4 MB，同一实现逐轮运行的读数
+        // 离散度达 ±15%（`VmHWM` 的页粒度 + 分配器复用），**比被判的 10% 还大**——
+        // 在分辨不出信号的档位上落锤，等于判噪声。k=5 的读数照录，不作判据。
+        let judged = k == 6;
         let mut cc_kb: Vec<u64> = Vec::new();
         let mut soup_kb: Vec<u64> = Vec::new();
         let mut idx_kb: Vec<u64> = Vec::new();
-        for _ in 0..REPS {
+        let mut ratios: Vec<f64> = Vec::new();
+        let started = Instant::now();
+        let mut rounds: usize = 0;
+        loop {
             let cc = support::run_arm(V5C_TEST, &format!("cc:{k}"));
             let mesh = support::run_arm(V5C_TEST, &format!("mesh:{CELLS_X}x{cz}"));
             let meshidx = support::run_arm(V5C_TEST, &format!("meshidx:{CELLS_X}x{cz}"));
@@ -205,40 +263,63 @@ fn v5c_cc_vs_mesh_build_peak() {
             println!("V5c k={k} cc     ：{}", cc.note);
             println!("V5c k={k} mesh   ：{}", mesh.note);
             println!("V5c k={k} meshidx：{}", meshidx.note);
+            rounds += 1;
+            let mut measured = true;
             match (cc.peak, mesh.peak, meshidx.peak) {
                 (Some(a), Some(b), Some(c)) => {
-                    cc_kb.push(a.delta_kb());
+                    let (d_cc, d_idx) = (a.delta_kb(), c.delta_kb());
+                    cc_kb.push(d_cc);
                     soup_kb.push(b.delta_kb());
-                    idx_kb.push(c.delta_kb());
+                    idx_kb.push(d_idx);
+                    // 逐轮配对：同一轮里两臂共享系统状态，比值比两个独立中位更稳。
+                    ratios.push(d_cc as f64 / d_idx.max(1) as f64);
                 }
                 _ => {
                     println!("V5c：k={k} 未测（本机无 /proc/self/status 或无 clear_refs）——不假装通过");
+                    measured = false;
                 }
+            }
+            if !measured {
+                break;
+            }
+            // 终止条件①（达标）：样本量够且已收敛 ⇒ 立刻落锤。
+            if rounds >= MIN_ROUNDS && (!judged || rel_spread(&ratios) <= RATIO_SPREAD_TOL) {
+                break;
+            }
+            // 终止条件②（超时 / 上限）：不无限采样，也不拿"再跑一次"赌结果。
+            if rounds >= MAX_ROUNDS || started.elapsed() >= DEADLINE {
+                println!(
+                    "V5c：k={k} 采样到达上限（{rounds} 轮 / {:.1} s），按现有 {} 个样本取中位落锤",
+                    started.elapsed().as_secs_f64(),
+                    cc_kb.len()
+                );
+                break;
             }
         }
         if cc_kb.is_empty() {
             continue;
         }
-        let med = |v: &mut Vec<u64>| {
-            v.sort_unstable();
-            v[v.len() / 2]
-        };
-        let (m_cc, m_soup, m_idx) = (med(&mut cc_kb), med(&mut soup_kb), med(&mut idx_kb));
-        println!(
-            "V5c：k={k} 四次运行 CC {cc_kb:?} KB ｜ 裸 soup 基准 {soup_kb:?} KB ｜ 同产物形态基准 {idx_kb:?} KB\n             V5c：k={k} 中位 CC {m_cc} KB ｜ 裸 soup {m_soup} KB ⇒ {:+.1}%（不作判据）\
-             ｜ 同产物形态 {m_idx} KB ⇒ {:+.1}%（判据上界 +10%）",
-            (m_cc as f64 / m_soup.max(1) as f64 - 1.0) * 100.0,
-            (m_cc as f64 / m_idx.max(1) as f64 - 1.0) * 100.0
+        let (m_cc, m_soup, m_idx) = (
+            median_u64(&mut cc_kb),
+            median_u64(&mut soup_kb),
+            median_u64(&mut idx_kb),
         );
-        // 判据只在 k = 6 上落锤：k=5 的窗口只有 ~1.4 MB，同一实现四次运行的读数
-        // 离散度达 ±15%（`VmHWM` 的页粒度 + 分配器复用），**比被判的 10% 还大**——
-        // 在分辨不出信号的档位上落锤，等于判噪声。k=5 的读数照录，不作判据。
-        if k == 6 {
+        let mut paired = ratios.clone();
+        let ratio = median_f64(&mut paired);
+        println!(
+            "V5c：k={k} {rounds} 轮运行 CC {cc_kb:?} KB ｜ 裸 soup 基准 {soup_kb:?} KB ｜ 同产物形态基准 {idx_kb:?} KB\n             V5c：k={k} 中位 CC {m_cc} KB ｜ 裸 soup {m_soup} KB ⇒ {:+.1}%（不作判据）\
+             ｜ 同产物形态 {m_idx} KB ⇒ {:+.1}%（判据上界 +10%）\
+             ｜ 逐轮配对比值 {ratios:?} ⇒ 中位 {:+.1}%（判据用这一条）",
+            (m_cc as f64 / m_soup.max(1) as f64 - 1.0) * 100.0,
+            (m_cc as f64 / m_idx.max(1) as f64 - 1.0) * 100.0,
+            (ratio - 1.0) * 100.0
+        );
+        if judged {
             assert!(
-                (m_cc as f64 / m_idx.max(1) as f64 - 1.0) * 100.0 <= 10.0,
+                (ratio - 1.0) * 100.0 <= 10.0,
                 "V5c：k={k} CC 构建峰值中位 {m_cc} KB vs 同三角数索引网格 {m_idx} KB，\
-                 多出 {:+.1}%（上界 +10%）",
-                (m_cc as f64 / m_idx.max(1) as f64 - 1.0) * 100.0
+                 逐轮配对中位比值多出 {:+.1}%（上界 +10%）",
+                (ratio - 1.0) * 100.0
             );
         }
     }

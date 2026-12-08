@@ -1244,7 +1244,6 @@ mod tests {
             "patch 末位比较"
         );
         // 相等版本互相等价。
-        assert_eq!(SemVer::new(1, 2, 3), SemVer::new(1, 2, 3));
         assert!(SemVer::new(1, 0, 0) <= SemVer::new(1, 0, 0));
         // 默认版本为零。
         assert_eq!(SemVer::default(), SemVer::new(0, 0, 0));

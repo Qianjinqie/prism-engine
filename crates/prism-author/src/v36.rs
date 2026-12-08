@@ -854,7 +854,6 @@ mod tests {
         let la = ((sa[0][0] - sa[1][0]).powi(2) + (sa[0][1] - sa[1][1]).powi(2)).sqrt();
         let lb = ((sb[0][0] - sb[1][0]).powi(2) + (sb[0][1] - sb[1][1]).powi(2)).sqrt();
         assert!(lb > la);
-        assert_eq!(trail_segments(&a, 1.0), trail_segments(&a, 1.0));
     }
 
     #[test]

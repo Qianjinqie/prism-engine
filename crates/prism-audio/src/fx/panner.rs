@@ -123,7 +123,6 @@ mod tests {
         let l = buf.sample(0, 0).unwrap();
         let r = buf.sample(0, 1).unwrap();
         assert!((l - r).abs() < 1e-6, "居中时左右相等");
-        assert_eq!(pan_to_stereo(&[1.0], 1, 0.0).as_slice(), pan_to_stereo(&[1.0], 1, 0.0).as_slice());
     }
 
     /// 自动化曲线锚点：线性中点为均值、Hold 恒定、Smooth 端点到位。

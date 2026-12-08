@@ -180,7 +180,12 @@ mod tests {
     #[test]
     fn zeta_deterministic() {
         let s = Complex64::new(0.5, 14.134725);
-        assert_eq!(zeta(s), zeta(s));
+        // 两次独立求值逐位一致（确定性）；不再是同表达式凑数。
+        let a = zeta(s);
+        let b = zeta(s);
+        assert_eq!((a.re.to_bits(), a.im.to_bits()), (b.re.to_bits(), b.im.to_bits()));
+        // 数学事实锚点：s 是首个非平凡零点，|ζ(s)| 应近 0（有效保护）。
+        assert!(a.abs() < 1e-5, "首个非平凡零点处 ζ(s) 应近 0，实得 {}", a.abs());
     }
 
     #[test]

@@ -34,7 +34,9 @@ use prism_mathviz::components::text::GlyphMemo;
 use prism_mathviz::eval::{eval_all, EvalContext, ParamValue};
 use prism_mathviz::param::{ParamConsumer, ParamTrack, FormulaSource};
 
+use crate::compose;
 use crate::easing::EasingKind;
+use crate::registry::{self, DrawKind, Prebuild};
 use crate::spec::{
     Background, ClipSpec, CounterText, DynPathTrack, FontKind, ImageSource, MorphSpec, PathTrack,
     SequenceTrack, ShapeKind, Track, Transition, WipeDir,
@@ -2392,6 +2394,98 @@ pub fn render_short_concat_faded_frames_each(
 
 // ---- 顶层渲染 ----
 
+/// 跨帧持久的粒子 sim 池：按「轨道结构路径」索引。
+///
+/// 路径是从片根到该粒子轨的索引链：顶层第 i 轨为 `[i]`，组 g 的第 c 个子轨为
+/// `[g, c]`，可任意深度嵌套。池在帧循环外预建一次，每帧对每个 sim 统一
+/// `step()` 一次（与顶层旧语义一致：sim 状态只由帧号决定，与可见性无关），
+/// 绘制时按路径只读取用。这消除了「组每帧重建 sim + seek 重放」的 O(n²)。
+struct SimPool {
+    map: std::collections::BTreeMap<Vec<usize>, ParticleSim>,
+}
+
+impl SimPool {
+    /// 递归预建整棵轨道树（含所有嵌套 Group children）里的粒子 sim。
+    fn build(tracks: &[Track], fps: u32) -> Self {
+        let mut map = std::collections::BTreeMap::new();
+        Self::collect(tracks, fps, &mut Vec::new(), &mut map);
+        Self { map }
+    }
+
+    fn collect(
+        tracks: &[Track],
+        fps: u32,
+        prefix: &mut Vec<usize>,
+        map: &mut std::collections::BTreeMap<Vec<usize>, ParticleSim>,
+    ) {
+        for (i, tr) in tracks.iter().enumerate() {
+            prefix.push(i);
+            match tr {
+                Track::ParticleField(pf) => {
+                    map.insert(prefix.clone(), v36::make_sim(pf, 1.0 / fps as f32));
+                }
+                Track::Group(g) => Self::collect(&g.children, fps, prefix, map),
+                _ => {}
+            }
+            prefix.pop();
+        }
+    }
+
+    /// 推进一帧：每个 sim 恰好 step 一次。O(sim 数)，与帧号无关。
+    fn step_all(&mut self) {
+        for sim in self.map.values_mut() {
+            sim.step();
+        }
+    }
+
+    /// 按路径只读取 sim。
+    fn get(&self, path: &[usize]) -> Option<&ParticleSim> {
+        self.map.get(path)
+    }
+
+    /// sim 总数（诊断/测试用）。
+    #[allow(dead_code)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// 公开：把一支声明式短片逐帧渲染为 RGBA8 回调（V3.2 样片流式出片用）。
+///
+/// 背景绘制、轨道绘制与帧循环全部收在 API 内部；回调每次收到一帧
+/// `width×height×4` 字节（行主序 RGBA8），用完即归还，不驻留全片。
+/// 给定同一 `spec` 必得逐字节一致的帧序列（"黄金"确定性）。
+/// 帧内共享状态：字体 / 缓存 / 参数快照 / 视口。
+///
+/// E* 之后新增能力只需构造 `Field`，不必再向此结构加字段。
+struct FrameState<'a> {
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration: f32,
+    frame: u64,
+    seed: u64,
+    bold: &'a Font<'a>,
+    regular: &'a Font<'a>,
+    regular_text_set: &'a FontSet,
+    bold_text_set: &'a FontSet,
+    math_font_set: &'a FontSet,
+    math_fonts: &'a MathFonts<'a>,
+    cache: &'a mut FontSetCache,
+    memo: &'a mut GlyphMemo,
+    color_tables: &'a mut ColoringCache,
+    custom_sets: &'a [Option<FontSet>],
+    /// 跨帧持久粒子 sim 池（按轨道结构路径索引）；只读查表，step 在帧级统一做。
+    sim_pool: &'a SimPool,
+    /// 当前轨道的结构路径前缀（顶层空，递归进组时追加组索引）。
+    path: &'a [usize],
+    gen_paths_cache: &'a [Option<Vec<Vec<[f32; 2]>>>],
+    eval_ctx: Option<&'a EvalContext>,
+    scene_cam_pose: Option<prism_anim::CameraPose>,
+    viewport: [f32; 4],
+    params: &'a [(u32, f64)],
+}
+
 /// 公开：把一支声明式短片逐帧渲染为 RGBA8 回调（V3.2 样片流式出片用）。
 ///
 /// 背景绘制、轨道绘制与帧循环全部收在 API 内部；回调每次收到一帧
@@ -2408,71 +2502,52 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
     let regular = font_regular();
     let mut cache = FontSetCache::new();
     let mut memo = GlyphMemo::regular();
-    // V3.3 字体系统：每次渲染扫描一次两级字体目录并构建回退链（非每帧），
-    // 换字体文件后下次渲染即生效。扫描失败（不应发生）降级内置兜底。
     let math_font_set: FontSet = discover_font_set()
         .unwrap_or_else(|_| embedded_only_set().expect("内置兜底字体须可装载"));
     let math_fonts = MathFonts::Set(&math_font_set);
-    // V3.3 修 ζ tofu：普通文本也走回退链。正体字体固定槽 0（旧字符逐位不变），
-    // 用户字体补齐，再接内置数学兜底；标题/Caption/HUD 共用同一条链。
     let regular_text_set: FontSet = build_text_font_set("PrismSansSC-Regular", FONT_REGULAR);
     let bold_text_set: FontSet = build_text_font_set("PrismSansSC-Bold", FONT_BOLD);
-    // V3.3 · T03：整个成片共用一份 domain coloring 表缓存（按镜头键只建一次）。
     let mut color_tables = ColoringCache::default();
     let fbm = Fbm::new(2, 2.0, 0.5);
     let seed: u64 = 0x9E37_79B1;
 
-    // V3.6 · F10：粒子 sim 在帧循环外建一次，逐帧 step（同种子两遍逐位一致）。
-    // 与 spec.tracks 下标一一对应，seek 等价由 ParticleSim 自身保证。
-    let mut particle_sims: Vec<Option<ParticleSim>> = spec
-        .tracks
-        .iter()
-        .map(|tr| match tr {
-            Track::ParticleField(pf) => Some(v36::make_sim(pf, 1.0 / fps as f32)),
-            _ => None,
-        })
-        .collect();
-
-    // V3.6 · F11：生成场只生成一次，逐帧只推进 draw-on 进度（确定性不变）。
+    // 粒子 sim 改为帧循环外一次预建的持久池（覆盖整棵轨道树含嵌套组）。
+    // 每帧 step_all 各推进一次（与可见性无关），绘制按结构路径只读查表。
+    // 这消除了旧实现「组每帧重建 sim + advance_to(fi) 重放」的 O(n²)。
+    let mut sim_pool = SimPool::build(&spec.tracks, fps);
+    // 生成路径 / 字体缓存两条旁路仍按顶层轨索引预建（无状态，逐帧只读）。
     let gen_paths_cache: Vec<Option<Vec<Vec<[f32; 2]>>>> = spec
         .tracks
         .iter()
-        .map(|tr| match tr {
-            Track::GenArt(g) => Some(v36::gen_paths(g)),
+        .map(|tr| match registry::track_prebuild(tr) {
+            Prebuild::GenPaths => match tr {
+                Track::GenArt(g) => Some(v36::gen_paths(g)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let custom_sets: Vec<Option<FontSet>> = spec
+        .tracks
+        .iter()
+        .map(|tr| match registry::track_font_kind(tr) {
+            Some(FontKind::Custom(cs)) => Some(v36::custom_font_set(cs)),
             _ => None,
         })
         .collect();
 
-    // V3.6 · N25：自定义字体回退链在渲染前建一次（按轨索引）；旧字体走原链。
-    let custom_sets: Vec<Option<prism_text::FontSet>> = spec
-        .tracks
-        .iter()
-        .map(|tr| {
-            let kind = match tr {
-                Track::Kinetic(k) => Some(k.font),
-                Track::Static(s) => Some(s.font),
-                Track::Typewriter(t) => Some(t.font),
-                Track::Counter(c) => Some(c.font),
-                Track::Sticky(s) => Some(s.font),
-                _ => None,
-            };
-            match kind {
-                Some(FontKind::Custom(spec)) => Some(v36::custom_font_set(spec)),
-                _ => None,
-            }
-        })
-        .collect();
-
-    // 帧循环被收进 API 内部。
     for fi in 0..frame_count {
-        let t = fi as f32 / fps as f32; // 0 .. duration 秒
+        let t = fi as f32 / fps as f32;
+
+        // 每帧对每个粒子 sim 恰好 step 一次。顺序为路径字典序（深度优先），
+        // 与既有逐轨绘制序逐位一致；sim 只由帧号决定，与可见性无关。
+        // 池跨帧持久 ⇒ 总 step 次数 O(帧数 × sim 数)，不再有 seek 重放。
+        sim_pool.step_all();
 
         let mut fbuf = Fbuf16F::new(w, h);
         paint_bg(&mut fbuf, t, &fbm, seed, &spec.background);
 
-        // V3.2 · P0-d：本帧唯一一次求值。先合并所有 Track::Param 的源采样与
-        // 表达式，构造一个 &EvalContext；四消费者只读同一快照（类型层面同源）。
-        // 冻结参数（ParamSource::Const）时 values 逐帧相同 ⇒ 画面逐帧一致。
+        // 本帧唯一一次参数求值；场层读同一快照（能力 C：讲画共轴）。
         let param_tracks: Vec<&ParamTrack> = spec
             .tracks
             .iter()
@@ -2489,33 +2564,207 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
             }
             Some(eval_all(&sources, &exprs, t as f64, fi as u64))
         };
+        // 参数快照取自本帧唯一一次 `eval_all` 的 BTreeMap（键升序、确定性）。
+        // 不设 id 上限：`ParamId` 是 u32，用户可用 700/900 等任意 id；场层
+        // `FieldCtx::param` 必须能读到同一快照里的全部标量参数（能力 C 讲画共轴）。
+        let params: Vec<(u32, f64)> = eval_ctx
+            .as_ref()
+            .map(|ec| {
+                ec.values
+                    .iter()
+                    .filter_map(|(&id, v)| v.as_scalar().map(|s| (id, s)))
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        // V3.6 · F9：相机预设的 pose(t) 每帧求值一次，驱动真正 3D 轨的相机
-    // （Dolly 必须让 3D 物体透视变化，不能只是帧末 2D 缩放）。
-    let scene_cam_pose: Option<prism_anim::CameraPose> = spec.tracks.iter().find_map(|tr| {
-        if let Track::CameraFx(cx) = tr {
-            if let Some(m) = cx.camera_move {
-                Some(m.pose(t))
+        let scene_cam_pose: Option<prism_anim::CameraPose> = spec.tracks.iter().find_map(|tr| {
+            if let Track::CameraFx(cx) = tr {
+                if let Some(m) = cx.camera_move {
+                    Some(m.pose(t))
+                } else {
+                    cx.dolly_zoom.map(|d| d.pose(t))
+                }
             } else {
-                cx.dolly_zoom.map(|d| d.pose(t))
+                None
             }
-        } else {
-            None
-        }
-    });
+        });
 
-    for (track_index, track) in spec.tracks.iter().enumerate() {
+        let mut st = FrameState {
+            width: w,
+            height: h,
+            fps,
+            duration: spec.duration,
+            frame: fi as u64,
+            seed,
+            bold: &bold,
+            regular: &regular,
+            regular_text_set: &regular_text_set,
+            bold_text_set: &bold_text_set,
+            math_font_set: &math_font_set,
+            math_fonts: &math_fonts,
+            cache: &mut cache,
+            memo: &mut memo,
+            color_tables: &mut color_tables,
+            custom_sets: &custom_sets,
+            sim_pool: &sim_pool,
+            path: &[],
+            gen_paths_cache: &gen_paths_cache,
+            eval_ctx: eval_ctx.as_ref(),
+            scene_cam_pose,
+            viewport: [0.0, 0.0, w as f32, h as f32],
+            params: &params,
+        };
+
+        // 主循环只按声明表的四类路由：FrameFx 跳过、Field 走场层、
+        // Group 走嵌套合成、Legacy 为冻结的 V3.4/V3.6 位级基线。
+        draw_tracks(&mut fbuf, &spec.tracks, &mut st, t, fi, 0);
+
+        // 帧末效果链：纹理 → 调色 → 后处理 → 镜头（顺序固定，确定性）。
+        apply_frame_fx(&mut fbuf, &spec.tracks, t, spec.duration, fi as u64);
+
+        let pixels = fbuf.to_framebuffer().pixels;
+        on_frame(&pixels);
+    }
+}
+
+/// 逐轨绘制：按声明表路由；`base` 为轨索引偏移（嵌套组从 0 重排预建缓存）。
+fn draw_tracks(
+    mut fbuf: &mut Fbuf16F,
+    tracks: &[Track],
+    st: &mut FrameState<'_>,
+    t: f32,
+    fi: usize,
+    base: usize,
+) {
+    let w = st.width;
+    let h = st.height;
+    let fps = st.fps;
+    let duration = st.duration;
+    let bold = st.bold;
+    let regular = st.regular;
+    let regular_text_set = st.regular_text_set;
+    let bold_text_set = st.bold_text_set;
+    let math_font_set = st.math_font_set;
+    let math_fonts = st.math_fonts;
+    let mut cache = &mut *st.cache;
+    let mut memo = &mut *st.memo;
+    let mut color_tables = &mut *st.color_tables;
+    let custom_sets = st.custom_sets;
+    let sim_pool = st.sim_pool;
+    let parent_path = st.path;
+    let gen_paths_cache = st.gen_paths_cache;
+    let eval_ctx = st.eval_ctx;
+    let scene_cam_pose = st.scene_cam_pose.clone();
+    let viewport = st.viewport;
+    let params = st.params;
+
+    for (index, track) in tracks.iter().enumerate() {
+        let track_index = base + index;
+        // 本轨在轨道树中的完整结构路径（顶层 = [index]，组内追加父前缀）。
+        let mut track_path: Vec<usize> = parent_path.to_vec();
+        track_path.push(index);
+        let meta = registry::track_meta(track);
+        match meta.draw {
+            // 帧级轨在逐轨循环之后由 post.rs 固定顺序应用。
+            DrawKind::FrameFx => continue,
+            // E* 通用出口：10 原语 + 组合子的场在 Fbuf16F 上采样。
+            DrawKind::Field => {
+                if let Track::Field(x) = track {
+                    let env = crate::field::FieldEnv {
+                        width: st.width,
+                        height: st.height,
+                        fps: st.fps,
+                        duration: st.duration,
+                        frame: st.frame,
+                        seed: st.seed,
+                        viewport,
+                        params,
+                    };
+                    crate::field::paint_field(fbuf, x, t, meta.rank, &env);
+                } else {
+                    unreachable!("声明表 DrawKind::Field 必须对应 Track::Field")
+                }
+            }
+            // 组/作用域：子缓冲递归渲染，再按混合模式合回父缓冲。
+            DrawKind::Group => {
+                if let Track::Group(g) = track {
+                    let env = fade_factor(t, g.at, g.in_sec, g.out_sec, g.out_at, duration);
+                    if env <= 0.0 { continue; }
+                    let (rx, ry, rw, rh) = g.viewport.clipped(w, h);
+                    if rw == 0 || rh == 0 { continue; }
+                    let mut sub = compose::opaque_buffer(rw, rh);
+                    // 组内粒子 sim 不再每帧重建：它已在帧循环外由 SimPool 按结构路径
+                    // [g, c, …] 预建并逐帧 step_all。此处只把当前组路径传给子递归，
+                    // 由 Legacy 粒子分支按同一路径只读查表绘制。O(n) 而非 seek 重放。
+                    let child_gen: Vec<Option<Vec<Vec<[f32; 2]>>>> = g
+                        .children
+                        .iter()
+                        .map(|tr| match registry::track_prebuild(tr) {
+                            Prebuild::GenPaths => match tr {
+                                Track::GenArt(ga) => Some(v36::gen_paths(ga)),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect();
+                    let child_custom: Vec<Option<FontSet>> = g
+                        .children
+                        .iter()
+                        .map(|tr| match registry::track_font_kind(tr) {
+                            Some(FontKind::Custom(cs)) => Some(v36::custom_font_set(cs)),
+                            _ => None,
+                        })
+                        .collect();
+                    let child_viewport = compose::Viewport::nested(viewport, g.viewport).as_array();
+                    let mut child_st = FrameState {
+                        width: st.width,
+                        height: st.height,
+                        fps: st.fps,
+                        duration: st.duration,
+                        frame: st.frame,
+                        seed: st.seed,
+                        bold,
+                        regular,
+                        regular_text_set,
+                        bold_text_set,
+                        math_font_set,
+                        math_fonts,
+                        cache: &mut *cache,
+                        memo: &mut *memo,
+                        color_tables: &mut *color_tables,
+                        custom_sets: &child_custom,
+                        sim_pool,
+                        path: &track_path,
+                        gen_paths_cache: &child_gen,
+                        eval_ctx,
+                        scene_cam_pose: scene_cam_pose.clone(),
+                        viewport: child_viewport,
+                        params,
+                    };
+                    draw_tracks(&mut sub, &g.children, &mut child_st, t, fi, 0);
+                    // 组内的帧级轨同样按固定顺序应用（递归作用域，不静默丢弃）。
+                    apply_frame_fx(&mut sub, &g.children, t, duration, fi as u64);
+                    compose::blend_layer(
+                        fbuf, &sub, rx as i32, ry as i32,
+                        g.opacity * env, g.blend,
+                    );
+                } else {
+                    unreachable!("声明表 DrawKind::Group 必须对应 Track::Group")
+                }
+            }
+            // 冻结的 V3.4/V3.6 位级基线：match 体逐字来自改动前代码。
+            DrawKind::Legacy => {
             match track {
                 Track::Kinetic(k) => {
-                    let env = fade_factor(t, k.at, k.in_sec, k.out_sec, k.out_at, spec.duration);
+                    let env = fade_factor(t, k.at, k.in_sec, k.out_sec, k.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     let (font, text_set) = match k.font {
-                        FontKind::Bold => (&bold, &bold_text_set),
-                        FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Bold => (bold, bold_text_set),
+                        FontKind::Regular => (regular, regular_text_set),
                         FontKind::Custom(_) => (
-                            &regular,
+                            regular,
                             custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
                         ),
                     };
@@ -2527,15 +2776,15 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     );
                 }
                 Track::Static(s) => {
-                    let env = fade_factor(t, s.at, s.in_sec, s.out_sec, s.out_at, spec.duration);
+                    let env = fade_factor(t, s.at, s.in_sec, s.out_sec, s.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     let (font, text_set) = match s.font {
-                        FontKind::Bold => (&bold, &bold_text_set),
-                        FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Bold => (bold, bold_text_set),
+                        FontKind::Regular => (regular, regular_text_set),
                         FontKind::Custom(_) => (
-                            &regular,
+                            regular,
                             custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
                         ),
                     };
@@ -2548,15 +2797,15 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     );
                 }
                 Track::Typewriter(tw) => {
-                    let env = fade_factor(t, tw.at, tw.in_sec, tw.out_sec, tw.out_at, spec.duration);
+                    let env = fade_factor(t, tw.at, tw.in_sec, tw.out_sec, tw.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     let (font, text_set) = match tw.font {
-                        FontKind::Bold => (&bold, &bold_text_set),
-                        FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Bold => (bold, bold_text_set),
+                        FontKind::Regular => (regular, regular_text_set),
                         FontKind::Custom(_) => (
-                            &regular,
+                            regular,
                             custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
                         ),
                     };
@@ -2580,7 +2829,7 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     );
                 }
                 Track::Accent(a) => {
-                    let env = fade_factor(t, a.at, a.in_sec, a.out_sec, a.out_at, spec.duration);
+                    let env = fade_factor(t, a.at, a.in_sec, a.out_sec, a.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
@@ -2596,7 +2845,7 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     );
                 }
                 Track::Caption(c) => {
-                    let env = fade_factor(t, c.at, c.in_sec, c.out_sec, c.out_at, spec.duration);
+                    let env = fade_factor(t, c.at, c.in_sec, c.out_sec, c.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
@@ -2605,8 +2854,8 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     style.bg[3] *= env;
                     render_caption_with_fontset(
                         &mut fbuf,
-                        &regular_text_set,
-                        &regular,
+                        regular_text_set,
+                        regular,
                         &c.content,
                         &style,
                         &mut cache,
@@ -2614,12 +2863,12 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     .expect("Caption 文本须被字体回退链覆盖");
                 }
                 Track::Image(img) => {
-                    let env = fade_factor(t, img.at, img.in_sec, img.out_sec, img.out_at, spec.duration);
+                    let env = fade_factor(t, img.at, img.in_sec, img.out_sec, img.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     let off =
-                        image_offset(t, img.at, img.in_sec, img.out_sec, img.out_at, img.move_from, spec.duration);
+                        image_offset(t, img.at, img.in_sec, img.out_sec, img.out_at, img.move_from, duration);
                     draw_image(
                         &mut fbuf,
                         &img.source,
@@ -2631,7 +2880,7 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     );
                 }
                 Track::Shape(sh) => {
-                    let env = fade_factor(t, sh.at, sh.in_sec, sh.out_sec, sh.out_at, spec.duration);
+                    let env = fade_factor(t, sh.at, sh.in_sec, sh.out_sec, sh.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
@@ -2641,36 +2890,36 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     fill_path(&mut fbuf, &pb, &Transform::IDENTITY, col, FillRule::Winding);
                 }
                 Track::Path(p) => {
-                    let env = fade_factor(t, p.at, p.in_sec, p.out_sec, p.out_at, spec.duration);
+                    let env = fade_factor(t, p.at, p.in_sec, p.out_sec, p.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     draw_path_track(&mut fbuf, p, t, env);
                 }
                 Track::Morph(m) => {
-                    let env = fade_factor(t, m.at, m.in_sec, m.out_sec, m.out_at, spec.duration);
+                    let env = fade_factor(t, m.at, m.in_sec, m.out_sec, m.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     draw_morph(&mut fbuf, m, t, env);
                 }
                 Track::DynPath(d) => {
-                    let env = fade_factor(t, d.at, d.in_sec, d.out_sec, d.out_at, spec.duration);
+                    let env = fade_factor(t, d.at, d.in_sec, d.out_sec, d.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     draw_dynpath(&mut fbuf, d, t, env);
                 }
                 Track::Counter(c) => {
-                    let env = fade_factor(t, c.at, c.in_sec, c.out_sec, c.out_at, spec.duration);
+                    let env = fade_factor(t, c.at, c.in_sec, c.out_sec, c.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     let (font, text_set) = match c.font {
-                        FontKind::Bold => (&bold, &bold_text_set),
-                        FontKind::Regular => (&regular, &regular_text_set),
+                        FontKind::Bold => (bold, bold_text_set),
+                        FontKind::Regular => (regular, regular_text_set),
                         FontKind::Custom(_) => (
-                            &regular,
+                            regular,
                             custom_sets[track_index].as_ref().expect("自定义字体回退链须已构建"),
                         ),
                     };
@@ -2678,95 +2927,95 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                     draw_counter(&mut fbuf, c, t, env, font, text_set, center_x, &mut cache);
                 }
                 Track::Sequence(q) => {
-                    let env = fade_factor(t, q.at, q.in_sec, q.out_sec, q.out_at, spec.duration);
+                    let env = fade_factor(t, q.at, q.in_sec, q.out_sec, q.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     draw_sequence(&mut fbuf, q, fi, fps, env, w, h);
                 }
                 Track::Param(pt) => {
-                    let env = fade_factor(t, pt.at, pt.in_sec, pt.out_sec, pt.out_at, spec.duration);
+                    let env = fade_factor(t, pt.at, pt.in_sec, pt.out_sec, pt.out_at, duration);
                     if env <= 0.0 {
                         continue;
                     }
                     // 四消费者只读同一个 &EvalContext（本帧求值一次，已在外层构造）。
                     if let Some(ref ctx) = eval_ctx {
                         draw_param_consumers(
-                            &mut fbuf, pt, ctx, env, &regular, &regular_text_set,
-                            &math_fonts, &mut cache, &mut memo, &mut color_tables,
+                            &mut fbuf, pt, ctx, env, regular, regular_text_set,
+                            math_fonts, &mut cache, &mut memo, &mut color_tables,
                         );
                     }
                 }
                 // ---- V3.4 新能力：全部只看到解析后的 Absolute 秒数 ----
                 Track::Formula(x) => {
                     let env = fade_factor(
-                        t, x.at.as_seconds().unwrap_or(0.0), x.in_sec, x.out_sec, x.out_at, spec.duration,
+                        t, x.at.as_seconds().unwrap_or(0.0), x.in_sec, x.out_sec, x.out_at, duration,
                     );
-                    capabilities::draw_formula(&mut fbuf, x, t, env, &math_font_set, &mut cache);
+                    capabilities::draw_formula(&mut fbuf, x, t, env, math_font_set, &mut cache);
                 }
                 Track::Annot(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
-                    capabilities::draw_annot(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
+                    capabilities::draw_annot(&mut fbuf, x, t, env, regular_text_set, regular, &mut cache);
                 }
                 Track::Directional(x) => {
-                    capabilities::draw_directional(&mut fbuf, x, t, &regular_text_set, &regular, &mut cache);
+                    capabilities::draw_directional(&mut fbuf, x, t, regular_text_set, regular, &mut cache);
                 }
                 Track::Count(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, duration);
                     capabilities::draw_count(&mut fbuf, x, t, env);
                 }
                 Track::Table(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
-                    capabilities::draw_table(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, duration);
+                    capabilities::draw_table(&mut fbuf, x, t, env, regular_text_set, regular, &mut cache);
                 }
                 Track::NodeGraph(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
-                    capabilities::draw_node_graph(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, duration);
+                    capabilities::draw_node_graph(&mut fbuf, x, t, env, regular_text_set, regular, &mut cache);
                 }
                 Track::Progress(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, 0.2, 0.0, None, duration);
                     capabilities::draw_progress(&mut fbuf, x, t, env);
                 }
                 Track::Attach(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
-                    capabilities::draw_attach(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
+                    capabilities::draw_attach(&mut fbuf, x, t, env, regular_text_set, regular, &mut cache);
                 }
                 Track::Projection(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     capabilities::draw_projection(&mut fbuf, x, t, env);
                 }
                 Track::Composite(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     capabilities::draw_composite(&mut fbuf, x, t, env);
                 }
                 Track::History(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
-                    capabilities::draw_history(&mut fbuf, x, t, env, &regular_text_set, &regular, &mut cache);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
+                    capabilities::draw_history(&mut fbuf, x, t, env, regular_text_set, regular, &mut cache);
                 }
                 Track::MatchCut(x) => capabilities::draw_match_cut(&mut fbuf, x, t),
                 // ---- V3.6 新能力（讲画共轴：新轨一律用解析后的 Absolute 秒数）----
                 Track::Trail(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     v36::draw_trail(&mut fbuf, x, t, env);
                 }
                 Track::Code(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
-                    v36::draw_code(&mut fbuf, x, &regular_text_set, &regular, &mut cache, env, None);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
+                    v36::draw_code(&mut fbuf, x, regular_text_set, regular, &mut cache, env, None);
                 }
                 Track::Sticky(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     let fallback = match x.font {
                         FontKind::Custom(_) => custom_sets[track_index].as_ref(),
                         _ => None,
@@ -2779,38 +3028,38 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                             &owned
                         }
                     };
-                    v36::draw_sticky(&mut fbuf, x, env, set, &regular, &mut cache);
+                    v36::draw_sticky(&mut fbuf, x, env, set, regular, &mut cache);
                 }
                 Track::Scale(x) => {
                     let env = fade_factor(
-                        t, x.at.as_seconds().unwrap_or(0.0), 0.2, 0.0, None, spec.duration,
+                        t, x.at.as_seconds().unwrap_or(0.0), 0.2, 0.0, None, duration,
                     );
                     v36::draw_scale(&mut fbuf, x, t, env, &mut memo);
                 }
                 Track::Gauge(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     v36::draw_gauge(&mut fbuf, x, env);
                 }
                 Track::Board3D(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     v36::draw_board(&mut fbuf, x, env);
                 }
                 Track::DualViewport(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     let value = eval_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.scalar(x.shared_param))
                         .unwrap_or(0.0);
                     v36::draw_dual_viewport(
-                        &mut fbuf, x, value, env, &regular_text_set, &regular, &mut cache,
+                        &mut fbuf, x, value, env, regular_text_set, regular, &mut cache,
                     );
                 }
                 Track::Scene3D(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, x.in_sec, 0.0, None, spec.duration);
+                    let env = fade_factor(t, at, x.in_sec, 0.0, None, duration);
                     // F9 pose → 3D 相机：保留原视口，只覆写 eye/target/fov。
                     let pose_view = scene_cam_pose.map(|pose| {
                         let mut v = x.view;
@@ -2827,32 +3076,33 @@ pub fn render_rgba_frames_each(spec: &ClipSpec, mut on_frame: impl FnMut(&[u8]))
                 }
                 Track::ParticleField(x) => {
                     let at = x.at.as_seconds().unwrap_or(0.0);
-                    let env = fade_factor(t, at, 0.2, 0.0, None, spec.duration);
-                    if let Some(sim) = particle_sims[track_index].as_mut() {
-                        sim.step();
+                    let env = fade_factor(t, at, 0.2, 0.0, None, duration);
+                    // sim 已在帧循环开头统一 step（含顶层与组内，按路径字典序），
+                    // 此处只按结构路径只读绘制，不再 step、不重建。
+                    if let Some(sim) = sim_pool.get(&track_path) {
                         v36::draw_particles(&mut fbuf, x, sim, env);
                     }
                 }
                 Track::GenArt(x) => {
                     let env = fade_factor(
-                        t, x.at.as_seconds().unwrap_or(0.0), 0.2, 0.0, None, spec.duration,
+                        t, x.at.as_seconds().unwrap_or(0.0), 0.2, 0.0, None, duration,
                     );
                     if let Some(ref paths) = gen_paths_cache[track_index] {
                         v36::draw_genart_cached(&mut fbuf, x, t, env, paths);
                     }
                 }
+                // ---- E* 通用出口与合成骨架（声明表路由；新能力不再加枚举变体）----
+                Track::Field(_) | Track::Group(_) => {
+                    unreachable!("声明表把 Field/Group 路由到专用分支，Legacy 不应收到")
+                }
                 // 帧级轨道（CameraFx / PostFx / TextureBg / Grade）在逐轨循环之后统一应用。
                 Track::CameraFx(_) | Track::PostFx(_) | Track::TextureBg(_) | Track::Grade(_) => {}
             }
+            }
         }
-
-        // 帧末效果链：纹理 → 调色 → 后处理 → 镜头（顺序固定，确定性）。
-        apply_frame_fx(&mut fbuf, &spec.tracks, t, spec.duration, fi as u64);
-
-        let pixels = fbuf.to_framebuffer().pixels;
-        on_frame(&pixels);
     }
 }
+
 
 /// 内部：把一支声明式短片渲染为逐帧 RGBA8 序列（收集式入口）。
 ///
@@ -3630,5 +3880,89 @@ mod v32_param_e2e_tests {
         let b = render_short(&spec);
         assert_eq!(&a[4..8], b"ftyp");
         assert_eq!(a, b, "同一 V3.2 参数轨两次出片必须逐字节一致");
+    }
+}
+
+#[cfg(test)]
+mod sim_pool_tests {
+    use super::*;
+    use crate::compose::GroupTrack;
+    use crate::spec::{EmitterParams, ParticleFieldTrack, ParticleForce};
+
+    fn pf(seed: u64) -> ParticleFieldTrack {
+        ParticleFieldTrack {
+            emitter: EmitterParams {
+                seed, rate: 60.0, speed: 1.5, lifetime: 4.0, ..Default::default()
+            },
+            force: ParticleForce::None,
+            box_rect: [0.0, 0.0, 64.0, 48.0],
+            trail_sec: 0.0,
+            color: [1.0; 4],
+            capacity: 128,
+            at: 0.0.into(),
+        }
+    }
+
+    /// 结构路径索引：顶层 [0]、组内 [1,0]、嵌套 [1,1,0] 各自独立建 sim。
+    #[test]
+    fn sim_pool_builds_one_sim_per_particle_track_including_nested_groups() {
+        let mut inner = GroupTrack::full(64, 48);
+        inner.children = vec![Track::ParticleField(pf(3))]; // 路径 [1,0]
+        let mut outer = GroupTrack::full(64, 48);
+        outer.children = vec![Track::ParticleField(pf(2)), Track::Group(inner)]; // [1,1,0]
+        let tracks = vec![
+            Track::ParticleField(pf(1)), // 路径 [0]
+            Track::Group(outer),         // 路径 [1]
+        ];
+        let pool = SimPool::build(&tracks, 12);
+        assert_eq!(pool.len(), 3, "顶层1 + 组1 + 嵌套1 = 3 个 sim");
+        assert!(pool.get(&[0]).is_some());
+        assert!(pool.get(&[1, 0]).is_some());
+        assert!(pool.get(&[1, 1, 0]).is_some());
+    }
+
+    /// O(n) 核心证据：step_all 调用 N 次 ⇒ 每个 sim.frame() 恰为 N。
+    /// 旧 seek 方案第 fi 帧从 0 重放 fi 次，第 N-1 帧 frame 也为 N，
+    /// 但累计 step 次数是 N(N+1)/2（平方）；持久池累计恰为 N（线性）。
+    #[test]
+    fn sim_pool_step_is_linear_in_frame_count() {
+        let tracks = vec![Track::ParticleField(pf(1))];
+        for n in [10u64, 20, 40] {
+            let mut p = SimPool::build(&tracks, 12);
+            for _ in 0..n {
+                p.step_all();
+            }
+            assert_eq!(
+                p.get(&[0]).unwrap().frame(),
+                n,
+                "step_all 调 {n} 次 ⇒ frame 恰为 {n}（每帧一次，线性）"
+            );
+        }
+        // frame 随 step 次数严格 +1（不跳变、不重放）
+        let mut p = SimPool::build(&tracks, 12);
+        let mut prev = p.get(&[0]).unwrap().frame();
+        for _ in 0..40 {
+            p.step_all();
+            let cur = p.get(&[0]).unwrap().frame();
+            assert_eq!(cur, prev + 1, "每帧 frame 必须恰好 +1");
+            prev = cur;
+        }
+    }
+
+    /// 同规格持久池两遍逐帧 step ⇒ 每个 sim 快照逐位一致（确定性）。
+    #[test]
+    fn sim_pool_two_runs_bit_identical() {
+        let tracks = vec![Track::ParticleField(pf(9))];
+        let mut a = SimPool::build(&tracks, 12);
+        let mut b = SimPool::build(&tracks, 12);
+        for _ in 0..30 {
+            a.step_all();
+            b.step_all();
+        }
+        assert_eq!(
+            a.get(&[0]).unwrap().snapshot_bytes(),
+            b.get(&[0]).unwrap().snapshot_bytes(),
+            "同 seed 两遍逐帧 step 须逐位一致"
+        );
     }
 }

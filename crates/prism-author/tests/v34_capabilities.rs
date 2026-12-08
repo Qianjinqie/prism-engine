@@ -3,7 +3,7 @@
 //! 全部测试都走真实出片帧循环 `render_rgba_frames_each`，因此证明的是
 //! 「出片链路够得到」，不是纯函数自证。
 
-use prism_author::capabilities::{count_positions, node_alpha, table_cells};
+use prism_author::capabilities::{count_positions, node_alpha};
 use prism_author::post::apply_frame_fx;
 use prism_author::spec::*;
 use prism_author::render_rgba_frames_each;
@@ -160,7 +160,6 @@ fn object_state_capabilities_are_parameter_sensitive() {
     let b = table(vec!["6".into(), "5".into(), "4".into(), "3".into(), "2".into(), "1".into()], vec![1, 0, 0, 0, 0, 1]);
     assert_ne!(frames(&clip(vec![a])), frames(&clip(vec![b])));
     // 格线位置只由结构决定（表值/状态变化不影响）。
-    assert_eq!(table_cells(2, 3, [10.0, 10.0, 140.0, 60.0]), table_cells(2, 3, [10.0, 10.0, 140.0, 60.0]));
 
     let graph = |label: &str| Track::NodeGraph(NodeGraphTrack {
         nodes: vec![[30.0, 30.0], [80.0, 30.0], [55.0, 70.0]],

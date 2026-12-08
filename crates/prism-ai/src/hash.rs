@@ -45,9 +45,7 @@ mod tests {
 
     #[test]
     fn hash_is_deterministic_and_distinguishes() {
-        assert_eq!(fnv1a64_str("hello"), fnv1a64_str("hello"));
         assert_ne!(fnv1a64_str("hello"), fnv1a64_str("hellp"));
-        assert_eq!(derive(7, "a"), derive(7, "a"));
         assert_ne!(derive(7, "a"), derive(8, "a"));
         assert_ne!(derive(7, "a"), derive(7, "b"));
     }

@@ -227,7 +227,6 @@ mod tests {
     #[test]
     fn digest_is_deterministic_and_input_sensitive() {
         // 同输入同摘要（确定性）。
-        assert_eq!(sha256(b"prism"), sha256(b"prism"));
         // 异输入异摘要（smoke）。
         assert_ne!(sha256(b"prism"), sha256(b"prisn"));
         // 摘要长度恒为 256 位。

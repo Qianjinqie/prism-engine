@@ -4,11 +4,15 @@
 //! 用 `std::process::Command` 真实起进程验证退出码、stderr/stderr 与落盘产物。
 //!
 //! 硬约束：零第三方依赖（仅 `std` + 内置 `#[test]`）；
-//! 临时目录一律放在 `std::env::temp_dir()` 下的独立子目录，互不干扰、
-//! 重复执行前先清理，保证测试幂等且不污染仓库内 `output/`。
+//! 临时目录一律用 `std::env::temp_dir()` 下**本进程唯一**的子目录
+//! （`prism-app-cli-<case>-<pid>-<seq>-<nanos>`），由 `TempDir` 守卫在 `Drop` 里
+//! 递归清理（断言失败也清），因此并发跑、重复跑都不互踩，也不在 `output/` 留痕。
 
 use std::fs;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::process::{Command, Output};
 
 /// 被测二进制（由 cargo 为集成测试自动构建并注入路径）。
@@ -27,13 +31,46 @@ const GOLDEN_EXAMPLE: &str = concat!(
 //  测试脚手架
 // ===========================================================================
 
-/// 在 `std::env::temp_dir()/prism_app_cli_tests/<name>` 创建独立临时目录。
-/// 先递归删除同名旧目录再创建，保证测试幂等、互不依赖执行顺序。
-fn temp_subdir(name: &str) -> PathBuf {
-    let dir: PathBuf = std::env::temp_dir().join("prism_app_cli_tests").join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("创建临时输出目录应成功");
-    dir
+/// 进程内自增序号（临时目录唯一化用；配合 pid + 纳秒）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 唯一临时输出目录（RAII）：`Drop` 递归清理——断言失败 panic 展开时也清理。
+///
+/// 名字 = `<temp_dir>/prism-app-cli-<case>-<pid>-<seq>-<nanos>`。
+/// 原来所有用例共用固定根 `prism_app_cli_tests/<case>`：两轮测试（或 `cargo test`
+/// 与本地手跑）重叠时，一方 `remove_dir_all` 会删掉另一方正在读的帧序列/manifest。
+/// pid 分进程、原子计数器分同进程并行用例、纳秒兜 pid 复用。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(case: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prism-app-cli-{case}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("创建临时输出目录应成功");
+        Self { path }
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 /// 运行 prism-app 二进制（继承测试进程的工作目录；所有传参均为绝对路径，
@@ -42,8 +79,8 @@ fn run_prism(args: &[&str]) -> Output {
     Command::new(EXE).args(args).output().expect("启动 prism-app 二进制应成功")
 }
 
-/// 把输出目录 PathBuf 转成命令行参数可用的 &str。
-fn as_arg(path: &PathBuf) -> &str {
+/// 把输出目录转成命令行参数可用的 &str。
+fn as_arg(path: &Path) -> &str {
     path.to_str().expect("临时路径应为合法 UTF-8")
 }
 
@@ -53,7 +90,7 @@ fn as_arg(path: &PathBuf) -> &str {
 
 #[test]
 fn cli_golden_path_renders_frame_sequence() {
-    let out_dir: PathBuf = temp_subdir("golden");
+    let out_dir = TempDir::create("golden");
     let out_arg: &str = as_arg(&out_dir);
 
     // 缩小分辨率 / 帧率以加速：64x48 @ 4fps，时长仍为 DSL 的 3s → ceil(4*3)=12 帧。
@@ -101,7 +138,7 @@ fn cli_golden_path_renders_frame_sequence() {
 
 #[test]
 fn cli_single_frame_mode_writes_preview_png() {
-    let out_dir: PathBuf = temp_subdir("single_frame");
+    let out_dir = TempDir::create("single_frame");
     let out_arg: &str = as_arg(&out_dir);
 
     let output: Output = run_prism(&[
@@ -135,8 +172,10 @@ fn cli_single_frame_mode_writes_preview_png() {
 #[test]
 fn cli_missing_file_exits_1_with_stderr() {
     // 不存在的场景文件：退出码 1，stderr 非空（含可读错误原因）。
-    let missing: PathBuf = std::env::temp_dir().join("prism_app_cli_tests_no_such_file.prism");
-    let _ = fs::remove_file(&missing); // 确保不存在
+    // 路径放在本进程唯一的临时目录里，天然不存在，也不会与任何并发运行的用例撞名。
+    let dir = TempDir::create("missing_file");
+    let missing: PathBuf = dir.join("no_such_file.prism");
+    assert!(!missing.exists(), "临时目录里不该有这个文件: {}", missing.display());
     let output: Output = run_prism(&[as_arg(&missing)]);
 
     assert_eq!(output.status.code(), Some(1), "文件不存在应以退出码 1 结束");
@@ -149,7 +188,7 @@ fn cli_missing_file_exits_1_with_stderr() {
 #[test]
 fn cli_bad_dsl_exits_1_with_dsl_line_prefix() {
     // 非法 DSL（词法错误 '@'）：退出码 1，stderr 包含带行号前缀「DSL 第」。
-    let dir: PathBuf = temp_subdir("bad_dsl");
+    let dir = TempDir::create("bad_dsl");
     let bad: PathBuf = dir.join("bad.prism");
     fs::write(&bad, "scene \"x\" {\n  radius @\n}\n").expect("写入坏 DSL 应成功");
 
@@ -202,7 +241,7 @@ fn cli_duration_zero_with_frame_mode_does_not_panic() {
     // 探查点：DSL 当前不校验 `duration 0s`。单帧模式下 t 被钳制为 duration=0，
     // `eval_camera_orbit` 内 0/0 → NaN 相机。判据：进程正常退出（0/1），
     // 绝不因 signal 崩溃，也不出现 Rust panic。
-    let dir: PathBuf = temp_subdir("dur_zero_frame");
+    let dir = TempDir::create("dur_zero_frame");
     let src: PathBuf = dir.join("dur0.prism");
     fs::write(
         &src,
@@ -236,7 +275,7 @@ fn cli_duration_zero_with_frame_mode_does_not_panic() {
 fn cli_fps_zero_full_mode_exits_1_without_panic() {
     // 探查点：`fps 0` + 整段模式。DSL 语义校验直接拒绝（fps ≥ 1），
     // 判据：退出码 1、stderr 非空、无 panic。
-    let dir: PathBuf = temp_subdir("fps_zero");
+    let dir = TempDir::create("fps_zero");
     let src: PathBuf = dir.join("fps0.prism");
     fs::write(&src, "scene \"x\" {\n}\ntimeline {\n  duration 1s\n  fps 0\n}\n")
         .expect("写入 fps=0 场景应成功");
@@ -254,7 +293,7 @@ fn cli_duration_zero_is_rejected_at_dsl_compile() {
     // 行为变更（M1 收口）：DSL 层现已校验 duration > 0（见 prism-dsl parse_timeline），
     // `duration 0s` 在编译期即被拒绝，不再走到渲染阶段的空帧路径。
     // 判据：退出码 1、stderr 含行号化 DSL 报错、无 panic。
-    let dir: PathBuf = temp_subdir("dur_zero_full");
+    let dir = TempDir::create("dur_zero_full");
     let src: PathBuf = dir.join("dur0_full.prism");
     fs::write(&src, "scene \"x\" {\n}\ntimeline {\n  duration 0s\n  fps 4\n}\n")
         .expect("写入 duration=0 场景应成功");

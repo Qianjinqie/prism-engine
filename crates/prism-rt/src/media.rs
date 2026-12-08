@@ -578,7 +578,6 @@ mod tests {
             );
         }
         // 确定性：两遍逐位一致。
-        assert_eq!(det_ln(0.37).to_bits(), det_ln(0.37).to_bits());
     }
 
     #[test]

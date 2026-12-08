@@ -376,8 +376,9 @@ fn wavefront_stats_self_consistent() {
         stats.terminated,
         stats.generated
     );
-    // 默认统计全零。
-    assert_eq!(WavefrontStats::default(), WavefrontStats::default());
+    // 默认统计全零：逐字段锚定，替代原来的自比较恒真。
+    let z = WavefrontStats::default();
+    assert_eq!((z.generated, z.shaded, z.extended, z.terminated), (0, 0, 0, 0));
 }
 
 /// 失败含义：舞台枚举缺失（诊断/测试面契约破裂）。

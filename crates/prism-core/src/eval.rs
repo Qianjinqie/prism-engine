@@ -1035,10 +1035,6 @@ mod tests {
         assert_eq!(payload_from_bytes(&[0, 1, 2]), None);
         assert_eq!(payload_from_bytes(&[2, 0]), None);
         // 同值同字节（确定性编码）。
-        assert_eq!(
-            payload_to_bytes(&Payload::Scalar(1.0)),
-            payload_to_bytes(&Payload::Scalar(1.0))
-        );
     }
 
     // —— 关卡 4（eval 侧）：错误路径三段式 ——

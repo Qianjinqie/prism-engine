@@ -199,7 +199,6 @@ mod tests {
     fn phase_is_pure_function_of_index() {
         let (f, sr) = (880.0_f32, 44_100_u32);
         for i in [0_usize, 1, 100, 123_457, 999_983] {
-            assert_eq!(sample_osc(Waveform::Sine, f, i, sr), sample_osc(Waveform::Sine, f, i, sr));
             // 直接重算同式（文档公式的独立对拍）。
             let p = (f as f64 * i as f64 / sr as f64).fract();
             assert!((sample_osc(Waveform::Sine, f, i, sr) as f64

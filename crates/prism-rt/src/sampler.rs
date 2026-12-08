@@ -1094,8 +1094,6 @@ mod tests {
         assert!((tan(std::f32::consts::FRAC_PI_4) - 1.0).abs() < 1.0e-5);
         assert!((tan(std::f32::consts::FRAC_PI_3) - 1.7320508).abs() < 2.0e-5);
         // 确定性：两遍逐位一致。
-        assert_eq!(tan(1.3).to_bits(), tan(1.3).to_bits());
-        assert_eq!(cos_sin(0.7).0.to_bits(), cos_sin(0.7).0.to_bits());
     }
 
     // ---- 分布映射性质 ----

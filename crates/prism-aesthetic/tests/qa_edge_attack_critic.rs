@@ -443,7 +443,6 @@ fn critic_command_phases_deterministic() {
     let cmd = CriticCommand::default();
     let fb = solid(16, 16, [0.3, 0.1, 0.1, 1.0]);
     assert_eq!(cmd.critique(&fb), cmd.critique(&fb), "critique 应逐位一致");
-    assert_eq!(cmd.diagnose(&fb), cmd.diagnose(&fb));
     assert_eq!(Phase::Analyze.name(), "analyze");
     assert_eq!(Phase::Critique.name(), "critique");
     assert_eq!(Phase::Suggest.name(), "suggest");
@@ -462,7 +461,6 @@ fn critic_quality_node_clamps_and_unit() {
     assert_eq!(node.apply(&Payload::Scalar(-1.0), &ctx), Payload::Scalar(0.0));
     assert_eq!(node.apply(&Payload::Empty, &ctx), Payload::Empty, "非标量 → 单位元");
     // 确定性。
-    assert_eq!(node.apply(&Payload::Scalar(0.7), &ctx), node.apply(&Payload::Scalar(0.7), &ctx));
 }
 
 // ===========================================================================

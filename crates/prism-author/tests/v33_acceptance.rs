@@ -110,8 +110,44 @@ fn mp4_metadata_matches_4500_frames_1280x720_30fps_150s() {
     assert!((dur - 150.0).abs() < 1e-3, "时长须 150.0s，实得 {dur}");
 }
 
-fn extract_frames() -> Vec<PathBuf> {
-    let dir = Path::new("/tmp/v33_acceptance_frames");
+/// 进程内自增序号（抽帧目录唯一化用；配合 pid + 纳秒）。
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 唯一临时目录（RAII）：`Drop` 递归清理——断言失败 panic 展开时也清理。
+///
+/// 抽帧目录原来是硬编码 `/tmp/v33_acceptance_frames`：两轮验收（或两个 worktree）
+/// 同时跑就会互相覆盖 8 张 PNG，`load_rgba` 可能读到别人写了一半的帧。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(stem: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prism-v33-{stem}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("建抽帧目录");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn extract_frames(dir: &Path) -> Vec<PathBuf> {
     std::fs::create_dir_all(dir).expect("建抽帧目录");
     let mp4 = mp4_path();
     let mut paths = Vec::with_capacity(TIMES.len());
@@ -417,7 +453,8 @@ fn v33_full_acceptance_c1_to_c12() {
     let table_h = table.hue_entropy_bits();
     eprintln!("[V3.3 验收] C5 表级色相熵 {table_h:.4} bit");
 
-    let paths = extract_frames();
+    let frames_dir = TempDir::create("frames");
+    let paths = extract_frames(frames_dir.path());
     let frames: Vec<Vec<u8>> = paths.iter().map(|p| load_rgba(p)).collect();
     let medians: Vec<Vec<f32>> = frames.iter().map(|f| row_medians(f)).collect();
 

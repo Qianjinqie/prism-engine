@@ -1251,10 +1251,6 @@ mod tests {
             }
         }
         // 确定：同键恒同值。
-        assert_eq!(
-            onset_offset_sec(3, 7, VOICE_ARP).to_bits(),
-            onset_offset_sec(3, 7, VOICE_ARP).to_bits()
-        );
         // 真实变化：不同键必须产生不同值（非恒定函数）。
         let onsets: HashSet<u32> = (0..200_u64)
             .map(|k| onset_offset_sec(k / 16, k % 16, VOICE_ARP).to_bits())

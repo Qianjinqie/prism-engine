@@ -439,7 +439,6 @@ mod tests {
 
     #[test]
     fn atan2_is_deterministic_and_handles_degenerate_inputs() {
-        assert_eq!(atan2(0.3, -0.7).to_bits(), atan2(0.3, -0.7).to_bits());
         // 退化：原点 / 零轴 / 非有限 —— 一律不产生 NaN。
         assert_eq!(atan2(0.0, 0.0), 0.0);
         assert_eq!(atan2(0.0, -1.0), PI);

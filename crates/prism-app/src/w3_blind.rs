@@ -597,7 +597,6 @@ mod tests {
     fn judge_is_blind_and_deterministic() {
         let a: Vec<f32> = observation(42, &[620, 0, 400, 300, 250, 500], false);
         let b: Vec<f32> = observation(42, &[620, 0, 400, 300, 250, 500], true);
-        assert_eq!(judge(&b, &a), judge(&b, &a));
         // 同一个输入顺序调换，判官结论必须跟着数值走（不是认位置）。
         let (v1, _) = judge(&a, &b);
         let (v2, _) = judge(&b, &a);

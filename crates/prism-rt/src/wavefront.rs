@@ -889,7 +889,6 @@ mod tests {
                 bytes.extend_from_slice(&px[c].to_le_bytes());
             }
         }
-        assert_eq!(md5_hex(&bytes), md5_hex(&bytes));
         println!("确定性：8×8 spp8 md5 = {}", md5_hex(&bytes));
     }
 

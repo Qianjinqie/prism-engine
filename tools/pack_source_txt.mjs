@@ -43,7 +43,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, '..');
 
 /** 当前出版版本（默认值）。出下一版时改这一个常量即可。 */
-const CURRENT_VERSION = '3.5.0-rc1';
+const CURRENT_VERSION = '3.5.0';
 
 /**
  * 解析版本号：位置参数（第一个非 -- 开头的参数）优先，其次环境变量

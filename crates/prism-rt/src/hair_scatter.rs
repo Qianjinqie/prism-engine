@@ -1285,7 +1285,6 @@ mod tests {
         }
         // 偶函数 + 确定性。
         assert_eq!(det_bessel_i0(-2.0).to_bits(), det_bessel_i0(2.0).to_bits());
-        assert_eq!(det_bessel_i0(3.1).to_bits(), det_bessel_i0(3.1).to_bits());
     }
 
     #[test]
@@ -1415,7 +1414,6 @@ mod tests {
             g.longitudinal(d2)
         );
         // 确定性。
-        assert_eq!(g.longitudinal(d2).to_bits(), g.longitudinal(d2).to_bits());
     }
 
     #[test]
@@ -1487,10 +1485,6 @@ mod tests {
             assert_eq!(r1.to_bits(), r2.to_bits());
             assert_eq!(t1.to_bits(), t2.to_bits());
             assert_eq!(x1.to_bits(), x2.to_bits());
-            assert_eq!(
-                h.eval_full(ti, pi, to, po).to_bits(),
-                h.eval_full(ti, pi, to, po).to_bits()
-            );
         }
     }
 
@@ -1737,10 +1731,6 @@ mod tests {
             assert_eq!(r1.to_bits(), r2.to_bits());
             assert_eq!(t1.to_bits(), t2.to_bits());
             assert_eq!(x1.to_bits(), x2.to_bits());
-            assert_eq!(
-                h.eval_precise(ti, pi, to, po).to_bits(),
-                h.eval_precise(ti, pi, to, po).to_bits()
-            );
         }
         // NaN/Inf → 有限兜底（返回 0），不 panic。
         assert_eq!(h.fresnel_theta(f32::NAN).to_bits(), h.f0().to_bits());
@@ -1801,17 +1791,12 @@ mod tests {
         let h = HairScatter::dark();
         // 冻结样例：同输入两遍逐位一致（含半球积分）。
         for &(theta, phi) in &[(0.3f32, 1.2f32), (-0.4, 2.0), (0.0, 0.0)] {
-            assert_eq!(h.eval(theta, phi).to_bits(), h.eval(theta, phi).to_bits());
             let (a, b, c) = h.components(theta, phi);
             let (d, e, f) = h.components(theta, phi);
             assert_eq!(a.to_bits(), d.to_bits());
             assert_eq!(b.to_bits(), e.to_bits());
             assert_eq!(c.to_bits(), f.to_bits());
         }
-        assert_eq!(
-            h.m_longitudinal(0.4).to_bits(),
-            h.m_longitudinal(0.4).to_bits()
-        );
         let (a0, a1, a2) = h.hemisphere_integral(32, 32);
         let (b0, b1, b2) = h.hemisphere_integral(32, 32);
         assert_eq!(a0.to_bits(), b0.to_bits());

@@ -630,7 +630,6 @@ fn web_detect_support_native_stable() {
     use prism_gpu::web::{detect_support, WebGpuSupport};
     assert_eq!(detect_support(), WebGpuSupport::NotWasmTarget);
     // 反复调用稳定。
-    assert_eq!(detect_support(), detect_support());
 }
 
 /// 失败含义：WebGPU 后端 dispatch 计划的工作组数换算错误（除不尽未向上取整）。

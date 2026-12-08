@@ -42,6 +42,28 @@ fn painted(fb: &Fbuf16F) -> usize {
 }
 
 /// D1-1：`blit_glyph` 对 NaN/±Inf 笔位**完全拒绝**（不得画在原点）。
+/// 跨优化级别交接用指纹文件的**原子发布**。
+///
+/// 这里的最终路径（默认 `/tmp/prism_fp_<profile>.txt`）是 **debug 一趟 / release 一趟
+/// 之间的交接产物**，名字必须稳定——所以隔离的是**写入方式**，不是文件名：
+/// 先写本进程唯一的临时文件，再 `rename` 到最终路径。`rename` 在同一文件系统内是原子的，
+/// 读者只会看到"旧的完整指纹"或"新的完整指纹"，绝不会读到写了一半的半截值
+/// （`std::fs::write` 会先截断再写，并发下正好制造半截读）。
+fn write_fp_atomic(path: &str, content: &str) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = format!("{path}.tmp-{}-{seq}-{nanos}", std::process::id());
+    std::fs::write(&tmp, content).expect("写指纹临时文件失败");
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        panic!("指纹文件原子发布到 {path} 失败：{e}");
+    }
+}
+
 #[test]
 fn d1_1_blit_rejects_non_finite_pen() {
     let f = font_regular();
@@ -177,7 +199,7 @@ fn d1_6_dump_fingerprint_for_cross_profile_compare() {
         }
         fp.push('\n');
     }
-    std::fs::write(&out, &fp).expect("写指纹失败");
+    write_fp_atomic(&out, &fp);
     println!("[D1] 指纹已写入 {out}（{} 字节）", fp.len());
 }
 

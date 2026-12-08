@@ -9,10 +9,53 @@
 //! | V5 | 产品路径接线断言 + 静态门禁 | `v5_*` |
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prism_io::materialx::{
     self, compile_to_bsdf, coverage_report, coverage_table, BsdfParams, MtlxError, NodeKind,
 };
+
+/// 进程内自增序号（临时目录唯一化用；配合 pid + 纳秒）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 唯一临时目录（RAII，`Drop` 递归清理）。
+///
+/// 原实现是 `temp_dir()/prism_v25_b4_product`：**prism-app 的
+/// `v25_b4_mtlx_product.rs` 用的是同一个名字**，而 `cargo test --workspace` 会并行
+/// 跑这两个二进制 ⇒ 两边各自 `remove_dir_all` + `create_dir_all` 同一个目录，
+/// 一方写好的 `golden.mtlx` 会被另一方删掉。前缀带 crate 名 + pid + 序号 + 纳秒后，
+/// 两个 crate 之间、两轮测试之间都不可能再撞。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(stem: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prism-io-{stem}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("创建临时目录应成功");
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 /// 覆盖度判据表的 21 种节点（nodedef 原文，逐个编译）。
 const NODEDEFS: &[&str] = &[
@@ -341,9 +384,7 @@ fn v4_double_run_is_byte_identical() {
 
 #[test]
 fn v5_product_path_compiles_file_and_maps_bsdf() {
-    let dir = std::env::temp_dir().join("prism_v25_b4_product");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::create("mtlx-product");
     let p = dir.join("golden.mtlx");
     fs::write(&p, golden_doc()).unwrap();
     let pack = materialx::compile_file(p.to_str().unwrap()).unwrap();

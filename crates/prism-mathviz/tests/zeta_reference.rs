@@ -140,8 +140,40 @@ fn no_libm_in_mathviz_sources() {
     assert!(!files.is_empty(), "须扫到 mathviz 源码");
     for f in files {
         let src = std::fs::read_to_string(&f).expect("读源码");
+        // 只扫代码，不扫注释/文档：注释里写「禁 libm」「不依赖 libm」正是遵守
+        // 纪律的说明，裸字符串匹配会把它们误判成违规。逐行剥掉 // 之后的部分，
+        // 块注释 /* */ 用状态机跳过，再检查禁用模式。
+        let mut code = String::with_capacity(src.len());
+        let mut in_block = false;
+        for line in src.lines() {
+            let mut s = String::with_capacity(line.len());
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if in_block {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        in_block = false;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block = true;
+                    i += 2;
+                } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    break;
+                } else {
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            code.push_str(&s);
+            code.push('\n');
+        }
         for pat in forbidden {
-            assert!(!src.contains(pat), "{} 含禁用 libm 模式 '{pat}'（G2）", f.display());
+            assert!(!code.contains(pat), "{} 的代码含禁用 libm 模式 '{pat}'（G2）", f.display());
         }
     }
 }

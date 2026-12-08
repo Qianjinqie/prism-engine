@@ -8,8 +8,14 @@
 //!    非空 MP4，且 stderr 不含任何 R5010；节点参数进逐帧接线凭证。
 
 use std::fs;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 进程内自增序号（临时目录唯一化用；配合 pid + 纳秒）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 最小合法 v2 示例：camera / material / sphere / text 四类已支持节点
 /// + title_card 展开形态（opacity 淡入淡出轨道）。1s @ 8fps = 8 帧。
@@ -41,10 +47,46 @@ fn run_render(prism_path: &PathBuf, out_path: &PathBuf) -> Output {
         .expect("子进程应可启动")
 }
 
-/// 把源码写到临时目录并返回路径（每次调用唯一文件名，避免并行测试互踩）。
-fn write_temp_prism(tag: &str, source: &str) -> PathBuf {
-    let dir: PathBuf = std::env::temp_dir().join(format!("prism-render-cli-{tag}"));
-    fs::create_dir_all(&dir).expect("临时目录应可创建");
+/// 唯一临时目录（RAII）：`Drop` 递归清理——断言失败 panic 展开时也清理。
+///
+/// 名字 = `<temp_dir>/prism-render-cli-<case>-<pid>-<seq>-<nanos>`。原来输入与输出
+/// 都写死 `prism-render-cli-<tag>/`：两轮 `cargo test` 重叠时，一方可能读到另一方
+/// 写了一半的 `case.prism` / `out.mp4`（"次次不同"的偶发失败正是这么来的）。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(case: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prism-render-cli-{case}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("临时目录应可创建");
+        Self { path }
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// 把源码写进给定临时目录并返回路径。
+fn write_prism(dir: &Path, source: &str) -> PathBuf {
     let path: PathBuf = dir.join("case.prism");
     fs::write(&path, source).expect("临时 .prism 应可写");
     path
@@ -52,10 +94,9 @@ fn write_temp_prism(tag: &str, source: &str) -> PathBuf {
 
 #[test]
 fn render_cli_exits_zero_and_writes_nonempty_mp4() {
-    let prism: PathBuf = write_temp_prism("ok", MINIMAL_PRISM);
-    let out: PathBuf = std::env::temp_dir()
-        .join("prism-render-cli-ok")
-        .join("out.mp4");
+    let dir = TempDir::create("ok");
+    let prism: PathBuf = write_prism(&dir, MINIMAL_PRISM);
+    let out: PathBuf = dir.join("out.mp4");
 
     let output: Output = run_render(&prism, &out);
 
@@ -80,10 +121,9 @@ fn render_cli_exits_zero_and_writes_nonempty_mp4() {
 #[test]
 fn render_cli_syntax_error_reports_line_and_exits_one() {
     let bad: &str = "// prism-dsl 1\nmovie \"x\" { duration 1s fps 8 }\nscene \"s\" { duration bogus }\n";
-    let prism: PathBuf = write_temp_prism("syntax", bad);
-    let out: PathBuf = std::env::temp_dir()
-        .join("prism-render-cli-syntax")
-        .join("out.mp4");
+    let dir = TempDir::create("syntax");
+    let prism: PathBuf = write_prism(&dir, bad);
+    let out: PathBuf = dir.join("out.mp4");
 
     let output: Output = run_render(&prism, &out);
 
@@ -99,12 +139,11 @@ fn render_cli_particles_node_is_no_longer_rejected_r5010() {
     // W2 §5.3 出口：旧 R5010 断言改为「不再拒绝」——particles 接进求值链
     // 源头后照常出片，绝不静默拒绝，也不静默降级。
     let src: &str = "// prism-dsl 1\nmovie \"x\" { duration 1s fps 8 resolution 96x54 }\nscene \"s\" {\n  duration 1s\n  layer particles { count 50 speed 1 }\n}\n";
-    let prism: PathBuf = write_temp_prism("particles", src);
-    let out: PathBuf = std::env::temp_dir()
-        .join("prism-render-cli-particles")
-        .join("out.mp4");
-    // 上一轮失败可能留下旧文件，先清掉，保证「本次真的写出了文件」。
-    let _ = fs::remove_file(&out);
+    let dir = TempDir::create("particles");
+    let prism: PathBuf = write_prism(&dir, src);
+    let out: PathBuf = dir.join("out.mp4");
+    // 目录是本进程唯一新建的，`out.mp4` 必然不存在（守卫会把它连同目录一起清掉）。
+    assert!(!out.exists(), "临时目录里不该已有 out.mp4: {}", out.display());
 
     let output: Output = run_render(&prism, &out);
 

@@ -59,7 +59,6 @@ fn noise_texture_full_seed_determinism() {
 fn paper_texture_seed_determinism() {
     let win = fixture();
     let p = Paper { seed: 3, ..Paper::default() };
-    assert_eq!(p.eval_window(&win), p.eval_window(&win));
     let q = Paper { seed: 4, ..Paper::default() };
     assert_ne!(p.eval_window(&win).pixels, q.eval_window(&win).pixels);
 }

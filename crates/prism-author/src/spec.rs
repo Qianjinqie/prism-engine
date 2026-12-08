@@ -706,41 +706,20 @@ pub enum Track {
     ParticleField(ParticleFieldTrack),
     /// F11 生成艺术接出片（复用 PathTrack 光栅核心）。
     GenArt(GenArtTrack),
+    /// E* 通用出口：场表达式（10 原语 + 组合子），新能力不再加枚举变体。
+    Field(crate::field::FieldTrack),
+    /// 组/作用域：视口 + 子轨嵌套合成（保留 `box_rect` 特例）。
+    Group(crate::compose::GroupTrack),
 }
 
 impl Track {
     /// 把本轨内全部 `TimeRef` 一次性解析为绝对秒数（N17）。
+    ///
+    /// 行为单一事实源已迁到 [`crate::registry::resolve_times`]（声明表生成，
+    /// 穷尽无通配臂）：此处保留方法签名，旧轨「全为绝对秒数」由表中
+    /// `resolve: no` 表达，逐一对应改动前的 26 分支 + `_ => {}`。
     pub fn resolve_times(&mut self, table: &[Vec<(f32, f32)>]) {
-        match self {
-            Self::Formula(t) => t.resolve_times(table),
-            Self::Annot(t) => t.resolve_times(table),
-            Self::Directional(t) => t.resolve_times(table),
-            Self::Count(t) => t.resolve_times(table),
-            Self::Table(t) => t.resolve_times(table),
-            Self::NodeGraph(t) => t.resolve_times(table),
-            Self::Progress(t) => t.resolve_times(table),
-            Self::Attach(t) => t.resolve_times(table),
-            Self::Projection(t) => t.resolve_times(table),
-            Self::Composite(t) => t.resolve_times(table),
-            Self::CameraFx(t) => t.resolve_times(table),
-            Self::PostFx(t) => t.resolve_times(table),
-            Self::TextureBg(t) => t.resolve_times(table),
-            Self::Grade(t) => t.resolve_times(table),
-            Self::History(t) => t.resolve_times(table),
-            Self::MatchCut(t) => t.resolve_times(table),
-            Self::Trail(t) => t.resolve_times(table),
-            Self::Code(t) => t.resolve_times(table),
-            Self::Sticky(t) => t.resolve_times(table),
-            Self::Scale(t) => t.resolve_times(table),
-            Self::Gauge(t) => t.resolve_times(table),
-            Self::Board3D(t) => t.resolve_times(table),
-            Self::DualViewport(t) => t.resolve_times(table),
-            Self::Scene3D(t) => t.resolve_times(table),
-            Self::ParticleField(t) => t.resolve_times(table),
-            Self::GenArt(t) => t.resolve_times(table),
-            // 旧轨全为绝对秒数，无需解析（向后兼容）。
-            _ => {}
-        }
+        crate::registry::resolve_times(self, table);
     }
 }
 

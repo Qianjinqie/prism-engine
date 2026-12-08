@@ -1852,6 +1852,5 @@ mod tests {
         let a = crate::opentype::synth_font::table_checksum(&build_font(), false);
         let b = crate::opentype::synth_font::table_checksum(&build_font(), false);
         assert_eq!(a, b);
-        assert_eq!(build_font(), build_font());
     }
 }

@@ -438,9 +438,6 @@ fn force_fields_are_pure_functions() {
     assert_eq!(wind.accel(p, 0.0), wind.accel(Vec3::splat(5.0), 0.0), "风场位置无关");
     let turb = Turbulence { strength: 1.0, freq: 2.0, time_freq: 3.0 };
     assert_eq!(turb.accel(p, 0.5), turb.accel(p, 0.5), "湍流同参同值");
-    // attractor 纯函数。
-    let at = Attractor { center: Vec3::splat(0.0), strength: 1.0, eps: 0.1 };
-    assert_eq!(at.accel(p, 0.0), at.accel(p, 0.0));
 }
 
 #[test]

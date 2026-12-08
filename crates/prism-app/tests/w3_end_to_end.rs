@@ -144,10 +144,6 @@ output { resolution 32x24 format png }
     assert!(!wf_c.values.contains_key("w3.geometry.signal"), "geometry 绝对匀质");
     assert_ne!(wf_a.canonical_bytes(), wf_c.canonical_bytes());
     // 逐帧帧值确定性（两跑逐字节）。
-    assert_eq!(
-        wiring_frame_values(&c, 1).canonical_bytes(),
-        wiring_frame_values(&c, 1).canonical_bytes()
-    );
 }
 
 #[test]

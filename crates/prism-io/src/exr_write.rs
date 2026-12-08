@@ -1629,7 +1629,6 @@ mod tests {
         let a = deflate_fixed(&payload);
         let b = deflate_fixed(&payload);
         assert_eq!(a, b, "fixed Huffman 输出须确定");
-        assert_eq!(deflate_zlib(&payload), deflate_zlib(&payload));
     }
 
     #[test]

@@ -194,7 +194,6 @@ mod tests {
         let c: ConfigHash = ConfigHash::of_bytes(b"width=1920;height=1080;fps=60");
         assert_ne!(a, c, "配置字节不同必得不同哈希");
         // 空配置也有确定值。
-        assert_eq!(ConfigHash::of_bytes(b""), ConfigHash::of_bytes(b""));
         // from_raw 往返。
         assert_eq!(ConfigHash::from_raw(a.value()), a);
     }

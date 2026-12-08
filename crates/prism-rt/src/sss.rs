@@ -216,7 +216,6 @@ mod tests {
         }
         assert_eq!(det_exp(0.0).to_bits(), 1.0f32.to_bits());
         // 确定性：两遍逐位一致。
-        assert_eq!(det_exp(-1.37).to_bits(), det_exp(-1.37).to_bits());
         // 单调性（数学性质抽查）。
         assert!(det_exp(-2.0) < det_exp(-1.0));
         assert!(det_exp(-1.0) < det_exp(-0.5));

@@ -579,6 +579,25 @@ fn batch_rejects_malformed_manifests() {
     assert!(batch::parse_manifest("source = \"a\"\n").is_err(), "块外键值应拒绝");
 }
 
+/// 本进程唯一的临时输出路径（**只作字符串传给 `run_batch`，不当真共享目录**）。
+///
+/// 原值写死 `/tmp/prism-w10-batch`、`/tmp/prism-w10-batch0`：`run_batch` 在源文件
+/// **读得到**的情形下会 `create_dir_all(out)` 并写帧序列——一旦谁在当前目录放了
+/// 同名源文件（或并发跑两份同样的测试），两个进程就会往同一个固定目录里写。
+/// 这两个用例目前靠"源文件不存在"提前返回，但固定绝对路径是没必要的隐患。
+fn scratch_out(stem: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir()
+        .join(format!("prism-w10-{stem}-{}-{seq}-{nanos}", std::process::id()))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// 空任务清单的 BatchConfig：run_batch 返回空结果，进度不回调（不 panic）。
 /// 失败代表：0 子任务除零/死循环。
 #[test]
@@ -597,7 +616,7 @@ fn batch_missing_file_reports_error() {
     let cfg = BatchConfig {
         tasks: vec![Task {
             source: "definitely-does-not-exist-w10.prism".to_string(),
-            out: "/tmp/prism-w10-batch".to_string(),
+            out: scratch_out("batch"),
             widths: vec![16],
             heights: vec![16],
             fps: vec![2],
@@ -616,7 +635,7 @@ fn batch_zero_workers_does_not_deadlock() {
     let cfg = BatchConfig {
         tasks: vec![Task {
             source: "nofile.prism".to_string(),
-            out: "/tmp/prism-w10-batch0".to_string(),
+            out: scratch_out("batch0"),
             widths: vec![8],
             heights: vec![8],
             fps: vec![1],

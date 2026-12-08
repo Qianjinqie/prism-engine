@@ -383,7 +383,6 @@ mod tests {
             }
         }
         // 两跑一致。
-        assert_eq!(delivery_plan(HwBackend::Vaapi), delivery_plan(HwBackend::Vaapi));
     }
 
     #[test]

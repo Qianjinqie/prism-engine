@@ -2048,7 +2048,6 @@ mod tests {
     #[test]
     fn fnv1a64_is_stable_and_distinguishes_cells() {
         // 哈希函数确定性 + 区分性：同输入同输出；不同格子坐标大概率不同键。
-        assert_eq!(fnv1a64(&[1, 2, 3]), fnv1a64(&[1, 2, 3]));
         assert_ne!(fnv1a64(&[1, 2, 3]), fnv1a64(&[3, 2, 1]));
         assert_ne!(fnv1a64(&[0, 0, 0]), fnv1a64(&[1, 0, 0]));
     }

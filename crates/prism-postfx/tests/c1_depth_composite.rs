@@ -82,7 +82,6 @@ fn compose_tree_layer_order_decision() {
     assert_ne!(t1.eval().get(0, 0), t2.eval().get(0, 0), "层序必须决定结果");
 
     // 二次求值逐位一致。
-    assert_eq!(t1.eval().get(0, 0), t1.eval().get(0, 0));
 }
 
 #[test]

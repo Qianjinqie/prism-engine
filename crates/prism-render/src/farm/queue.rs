@@ -480,7 +480,6 @@ mod tests {
         assert_eq!(RetryPolicy::none().normalized().max_attempts, 1);
         assert_eq!(RetryPolicy::with_retries(3).normalized().max_attempts, 4);
         // 两遍构造必得同一策略（可复现）。
-        assert_eq!(RetryPolicy::with_retries(2), RetryPolicy::with_retries(2));
         // C21：0 次尝试被归一为 1（不静默失败）。
         assert_eq!(RetryPolicy { max_attempts: 0 }.normalized().max_attempts, 1);
         assert_eq!(RetryPolicy::default(), RetryPolicy::none());

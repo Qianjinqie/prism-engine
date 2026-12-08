@@ -45,11 +45,18 @@
 //! - [`Track::Sequence`]（E4）：RGBA8 帧序列 + 源帧率，按场景时间取帧，
 //!   与 [`ImageTrack`] 的 Buffer 分支共用 blit 核心（`render::blit_rgba8`）。
 
+pub mod blocks;
 pub mod capabilities;
 pub mod combinators;
+/// D：组 / 视口 / 嵌套合成骨架（`box_rect` 为其特例）。
+pub mod compose;
 pub mod easing;
+/// E*：10 个有限固定像素盲原语 + 递归组合子 + 场求值上下文（能力 C）。
+pub mod field;
 pub mod film;
 pub mod post;
+/// `register_track!` 声明表：39 老变体 + 2 通用出口的单一事实源。
+pub mod registry;
 pub mod render;
 pub mod spec;
 pub mod timeline;
@@ -85,6 +92,17 @@ pub use spec::{
     ParticleForce, ParticleFieldTrack, GenAlgorithm, GenArtTrack,
 };
 pub use timeline::TimeRef;
+// E* 场层 + 声明表 + 合成骨架 + 内容积木的公开面。
+pub use blocks::{
+    bar_chart, beat_pulse, board_grid, coordinate_system, function_plot, gauge_dial, geometry_circle,
+    gradient, icosphere_wire, lattice_dots, lambert_sphere, marching_contour, orbit_light,
+    rhythm_bars, scale_ruler, secant_demo, solid, vignette, wipe,
+};
+pub use compose::{blend_layer, GroupTrack, Viewport};
+pub use field::{
+    finite, clamp01, paint_field, Field, FieldCtx, FieldEnv, FieldTrack, Rgb, Scalar,
+};
+pub use registry::{DrawKind, Prebuild, TrackMeta};
 
 #[cfg(test)]
 mod tests {
