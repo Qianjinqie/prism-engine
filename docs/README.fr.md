@@ -1,4 +1,3 @@
-
 <p align="center">
   <img src="https://cdn.jsdelivr.net/gh/Qianjinqie/prism-engine@main/docs/assets/prism-mark.png" width="140" alt="Prism Engine">
 </p>
@@ -35,78 +34,107 @@
 </p>
 
 <p align="center">
-  <sub>Pas une maquette, une sortie du moteur : 1200×675 · 256 spp · lancer de rayons + BSDF physique + tonemapping ACES. Source de la scène : <a href="gallery/gallery.rs"><code>docs/gallery/gallery.rs</code></a>.</sub>
+  <sub>Pas une maquette, mais une sortie du moteur : 1200×675, 256 spp, path tracing + BSDF physique + mappage de tons ACES. Scène : <a href="gallery/gallery.rs"><code>docs/gallery/gallery.rs</code></a>.</sub>
 </p>
 
 <p align="center">
-  <sub><b>870</b> fichiers · <b>30</b> crates · <b>376 000</b> lignes de Rust · <b>5016</b> tests · <b>22,9 Mo</b> en un seul fichier</sub>
+  <sub><b>875</b> fichiers &nbsp;·&nbsp; <b>30</b> crates &nbsp;·&nbsp; <b>376 k</b> lignes de Rust &nbsp;·&nbsp; <b>5016</b> tests &nbsp;·&nbsp; <b>23,74 MiB</b> en un seul fichier</sub>
 </p>
 
 <!-- TOC-START -->
 <details>
 <summary>Sommaire</summary>
 
-- [Carte des capacités](#capabilities)
+- [Ce que fait le moteur](#capabilities)
 - [Opérationnel en trois minutes](#quickstart)
-- [Un plan, un texte](#one-scene)
-- [Ou simplement l'API Rust](#rust-api)
-- [Des capacités qui ne tiennent pas dans la liste](#internals)
-- [Faits d'ingénierie](#engineering)
+- [Écrire une scène](#one-scene)
+- [Ou seulement l'API Rust](#rust-api)
+- [Quelques points à préciser](#internals)
+- [Choix d'ingénierie](#engineering)
 - [Architecture](#architecture)
-- [Compiler, tester, portes](#build-test)
+- [Compiler et vérifier](#build-test)
 - [Limites honnêtes](#boundaries)
-- [Conformité](#compliance)
-- [Licence](#license)
+- [Conformité et licence](#compliance)
 
 </details>
 <!-- TOC-END -->
 
 <a id="capabilities"></a>
-## Carte des capacités
+## Ce que fait le moteur
 
-Un moteur multimédia procédural en Rust. L'entrée est une scène `.prism` ou un appel à l'API Rust ; la sortie est une image fixe, une séquence d'images ou un montage final. Les couches suivent une chaîne média ; figer un instant donne une image, avancer et enregistrer donne une vidéo — chaque couche traite les deux de la même façon.
+Prism Engine réunit décodage, composition typographique, path tracing, simulation physique, synthèse audio et encodage final dans un seul pipeline. On lui donne un fichier de scène `.prism` ou un appel depuis Rust ; il renvoie une image fixe, une séquence d'images ou un montage terminé.
 
-| Couche | Ce qu'elle fait |
-| --- | --- |
-| **Lire** | PNG (8/16 bits, inversion des filtres), JPEG baseline (IDCT en virgule fixe, identique au bit près entre plateformes), EXR (lecture/écriture, famille de compression, DWA), RAW d'appareil, GIF / APNG image par image, WAV ; import glTF / OBJ / USDA, USD binaire .usdc (Crate) et dépaquetage .usdz, graphes de nœuds MaterialX (21 types de nœuds / 45 alias / 17 emplacements BSDF) ; chargement TTF/OTF avec chaîne de repli à quatre niveaux (intégrée → utilisateur → sous-ensembles multi-écritures → symboles mathématiques) |
-| **Composer** | Analyse OpenType, shaping GSUB/GPOS, bidirectionnel UAX #9, quatre formes arabes, composition verticale ; composition de formules (indices/exposants, fractions, radicaux, matrices, grands opérateurs) ; DSL v1/v2 compilé en graphe de triplets ; cinq combinateurs de haut niveau (carton titre / bandeau bas / écran divisé / Ken Burns / morph entre scènes) ; quatre transitions + morph, échantillonnables à tout instant |
-| **Rendre** | Path tracing + BSDF physique (diffus / spéculaire / verre / métal / subsurface), verre et métal par inversion stochastique (série de Neumann, Monte Carlo) ; volumes hétérogènes Woodcock ; intersections analytiques pour cylindres / cônes / tores / surfaces de révolution (quartique par Ferrari ; côté GPU, tessellation à tolérance de corde + SAH-BVH, les quatre primitives à 0 différence) ; maillages triangulaires + SAH-BVH (tri stable, construction déterministe) ; maillages cuits en SDF pour booléens / déformation de domaine / collision exacte ; pipeline de textures bitmap (UV / bilinéaire·trilinéaire / mip sur 7 niveaux / cartes de normale·rugosité / décodage sRGB) ; environnement HDR et IBL avec échantillonnage par importance + MIS ; instanciation de géométrie (112 B d'emplacements d'instance + BLAS locales partagées) ; subdivision Catmull-Clark + déplacement ; échantillonnage adaptatif par pixel ; milieux participants multi-régions (régions disjointes + ordre de priorité) ; géométrie de mèches + échantillonnage Marschner ; CpuRef comme backend de première classe + pipelines Vulkan compute et ray tracing; rastérisation de chemins vectoriels 2D à couverture analytique (scanline CPU et compute Vulkan/WebGPU de même forme, identique au bit près) |
-| **Simuler** | Solveur XPBD unifié — rigides / déformables / tissu / articulations / fluides / fracture sont six jeux de paramètres d'une même boucle de projection de contraintes ; fumée FLIP ; particules + AudioReactive ; contraintes et shading de cheveux ; champs de flux / systèmes L / automates cellulaires / réaction-diffusion / fractales / Voronoi ; solution analytique de ressorts et keyframes |
-| **Étalonner** | Étalonnage secondaire (sélections HSL + courbes RVB) ; presets cinematic / film / anime, avec trois niveaux (brouillon / standard / cinéma) chiffrés explicitement ; blur / bloom / vignette / aberration chromatique / sharpen / glitch / dissolve ; halation + grain argentique à deux échelles (dérivé dans le domaine du pixel) ; débruiteur triple ; quatre styles NPR (toon / watercolor / halftone / oil) ; fonctions de transfert PQ / HLG, sRGB linéaire ↔ ACEScg, transformation de sortie ACES, configurations OCIO (config.ocio → LUT 1D/3D en virgule fixe Q24) |
-| **Son** | Oscillateur PolyBLEP anti-repliement + enveloppe ADSR fermée + 4 presets d'ambiance ; bibliothèque de gammes + 12-TET + machine à états de progressions par grammaire fonctionnelle + conduite des voix ; arpégiateur / boîte à rythmes par pas / grille de mesures ; parseur SMF écrit à la main, sampleur SFZ, synthèse granulaire ; modélisation physique / panoramique spatial / chaînes d'effets ; mixage multipiste + limiteur de crête ; beat / onset / FFT, cuisson AudioReactive, normalisation de sonie ; WAV 16/24/32 bits aller-retour octet pour octet |
-| **Livrer** | Conteneur PRMV maison (v2/v3, v3 lit v1/v2) + codage temporel I/P ; contrôle de débit water-filling + estimation de mouvement qpel sous-pixel (PSNR mesuré +2,577 dB, taille −21,6 %) ; ffmpeg détecté à l'exécution — pipe stdin vers H.264/HEVC si présent, repli automatique en MJPEG sinon, il sort toujours un fichier ; conteneurs MP4 + MJPEG, séquences EXR ; ferme de frames multiprocessus (reprise possible, MD5 parallèle == MD5 série) ; mapping temporel NLE / keyframes / transitions |
-| **Intégrer** | Trois outils MCP stdio (`scene_check` / `render_submit` / `diagnose`) ; SDK de nœuds avec négociation de version sémantique + paquet de nœud d'exemple ; CLI (`render` / `preview` / `demo`) ; éditeur interactif à deux niveaux d'aperçu (Draft géométrique / Real faible spp, même moteur que l'image finale, identique au bit près) + incréments par signature de sous-graphe ; manifeste batch en produit cartésien ; squelette de sonde d'encodeur matériel pour trois plateformes (VideoToolbox / NVENC / VAAPI, sans backend branché) |
-| **Voie parallèle** | Art génératif : champs de flux / systèmes L / automates cellulaires / réaction-diffusion / Mandelbrot / Voronoi, draw-on vectoriel et graphiques. Assistance IA : couche d'inférence mock déterministe (storyboard / sous-titres / indications de couleur), poids de modèle lus comme données, multiplication-addition écrite ici, sans framework ML |
+L'image fixe et la vidéo viennent de la même description de scène. Figer un instant donne une image fixe ; avancer le long de l'axe temporel et enregistrer donne de la vidéo. Les deux passent par le même chemin d'évaluation.
 
-Le tableau ne liste que des capacités. Ce que chacune ne sait pas faire se trouve dans [Limites honnêtes](#limites-honnêtes), pas caché dans le tableau.
+Ci-dessous, par étape. La liste complète se trouve dans le code source.
+
+### Lire
+
+Images matricielles : PNG (8/16 bits, inversion des filtres), JPEG baseline (IDCT en virgule fixe, bit à bit identique sur toutes les plateformes), EXR (lecture et écriture, familles de compression, DWA), RAW d'appareil photo, et GIF/APNG image par image. L'audio lit le WAV.
+
+Formats de scène : import de glTF, OBJ et USDA, ainsi que les formes binaires USD .usdc et .usdz. Les graphes de nœuds MaterialX couvrent 21 types de nœud, 45 alias et 17 emplacements BSDF. Les polices TTF et OTF se chargent via une chaîne de repli à quatre niveaux : intégrée, utilisateur, sous-ensembles multilingues, puis symboles mathématiques.
+
+### Composer et rendre
+
+La composition couvre l'analyse OpenType, le façonnage GSUB/GPOS, le texte bidirectionnel UAX #9, les quatre formes arabes et la disposition verticale. Les formules gèrent les exposants et indices, les fractions, les radicaux, les matrices et les grands opérateurs. DSL v1 et v2 se compilent en un graphe de triplets. Au-dessus se placent cinq combinateurs : carton de titre, bandeau de nom, écran partagé, Ken Burns et morph entre scènes, plus quatre transitions et morph, tous échantillonnables à tout instant.
+
+Le rendu utilise le path tracing avec des BSDF physiques : diffus, spéculaire, verre, métal et subsurface. Le verre et le métal passent par une inversion stochastique (Monte Carlo en série de Neumann). Les volumes emploient le modèle hétérogène de Woodcock.
+
+L'intersection suit deux voies. Sphères, cylindres, cônes, tores et surfaces de révolution utilisent des solutions analytiques, les quartiques étant résolues par la forme fermée de Ferrari. Sur GPU, elles deviennent une tessellation à tolérance de corde plus un SAH-BVH, les quatre primitives affichant une différence nulle. Les maillages triangulaires utilisent un SAH-BVH avec tri stable pour des constructions déterministes. Les maillages peuvent aussi être cuits en SDF pour les opérations booléennes, la déformation de domaine et la collision exacte.
+
+Le pipeline de textures couvre les UV, le filtrage bilinéaire et trilinéaire, 7 niveaux de mip, les cartes normales et de rugosité, et le décodage sRGB. L'éclairage est un environnement HDR avec échantillonnage d'importance IBL et MIS. Parmi les autres capacités figurent l'instanciation géométrique (emplacements d'instance de 112 B plus BLAS local partagé), la subdivision Catmull-Clark avec déplacement, l'échantillonnage adaptatif par pixel, les milieux participants multirégions (régions disjointes avec ordre de priorité), la géométrie de mèches de cheveux et l'échantillonnage de Marschner.
+
+La couche d'expression décrit tout film intégrable avec 10 primitives aveugles au pixel (`const` / `T` / `X` / `Y` / `add` / `mul` / `scale` / `hinge` / `clamp01` / `rgb`, avec `func_φ` en option). Toutes sont des fonctions totales, non tronquées, librement imbriquables, exposées via `Track::Field` et complètes pour les films intégrables sous L¹. Au-dessus se trouvent 19 briques prêtes à l'emploi dans cinq catégories de film : vulgarisation mathématique, films d'ambiance, 3D, visualisation de données et motion design. Elles couvrent environ 99 % des besoins courants. Ajouter un type de Track se fait avec la table de déclaration `register_track!`, qui réduit cinq points de modification à un seul et vérifie l'exhaustivité à la compilation. `Viewport` et `GroupTrack` permettent une composition imbriquée récursive, et le contexte d'évaluation du champ transporte le temps continu et la résolution. Côté géométrie s'ajoutent les isolignes marching squares, les icosphères procédurales, une caméra 3D et scale_ruler / gauge / board3d.
+
+### Animer
+
+Corps rigides, corps souples, tissu, articulations, fluides et fracture partagent un seul solveur XPBD : six jeux de paramètres du même cycle de projection de contraintes. S'y ajoutent la fumée FLIP, les systèmes de particules (avec AudioReactive), les contraintes et l'ombrage des cheveux, les champs de flux, les L-systèmes, les automates cellulaires, la réaction-diffusion, les fractales, Voronoi, les solutions fermées de ressorts et les keyframes.
+
+### Couleur et son
+
+La correction secondaire utilise des sélections HSL plus des courbes RGB. Il existe des préréglages cinematic, film et anime, avec des réglages distincts pour les niveaux brouillon, standard et film. Outre blur, bloom, vignette, aberration chromatique, sharpen, glitch et dissolve, on trouve le halation, le grain de pellicule à double échelle dérivé dans l'espace pixel et une réduction de bruit trois en un. NPR propose quatre styles : toon, watercolor, halftone et oil. La gestion des couleurs couvre les fonctions de transfert PQ et HLG, la conversion entre sRGB linéaire et ACEScg dans les deux sens, la transformation de sortie ACES et la conversion de configurations OCIO en LUT 1D/3D en virgule fixe Q24.
+
+Le son est un noyau DAW intégré : oscillateur PolyBLEP anti-aliasing, enveloppe ADSR en forme fermée, 4 préréglages d'ambiance, bibliothèque de gammes avec 12-TET, automate à états avec grammaire fonctionnelle pour les progressions d'accords et conduite des voix, arpégiateur, boîte à rythmes par pas et grille de mesures et temps. Viennent s'y ajouter l'analyse SMF écrite à la main, l'échantillonneur SFZ, la synthèse granulaire, la modélisation physique, la spatialisation, les chaînes d'effets, le mixage multipiste et la limitation sûre des crêtes. L'analyse de beat, onset et FFT, le formatage AudioReactive et la normalisation de la sonorité sont inclus. Le WAV 16/24/32 bits fait un aller-retour octet pour octet.
+
+### Sortie et intégration
+
+Un conteneur PRMV propriétaire (v2 et v3, v3 lisant v1 et v2) porte le codage temporel des images I/P, la régulation de débit water-filling et l'estimation de mouvement sous-pixel qpel ; le PSNR mesuré est de +2,577 dB et la taille baisse de 21,6 %. ffmpeg est détecté à l'exécution : s'il est installé, il envoie vers H.264 ou HEVC via stdin ; sinon, il recule vers MJPEG. Il y a aussi des conteneurs MP4 et MJPEG, des séquences EXR, une ferme d'images multiprocédés avec tâches reprenables (MD5 parallèle égal à MD5 séquentiel) et le mappage temporel NLE avec keyframes.
+
+Les points d'intégration sont trois outils MCP stdio (`scene_check` / `render_submit` / `diagnose`), un SDK de nœuds avec négociation de version sémantique et paquet de nœuds d'exemple, une CLI (`render` / `preview` et autres), un éditeur interactif à deux niveaux d'aperçu (Draft pour les motifs géométriques, Real en faible spp, identique octet pour octet à l'image finale) avec incréments par signature de sous-graphe, les produits cartésiens de manifestes par lot, et un squelette de sonde d'encodeurs matériels sur trois plateformes (VideoToolbox / NVENC / VAAPI, sans backend branché).
+
+En marge se trouve l'art génératif : champs de flux, L-systèmes, automates cellulaires, réaction-diffusion, Mandelbrot, Voronoi, tracé progressif vectoriel et graphiques. S'y ajoute une couche d'inférence simulée déterministe pour storyboard, sous-titres et indications de couleur : les poids du modèle se lisent comme des données, l'arithmétique multiply-add est écrite à la main et aucun framework de ML n'est importé.
+
+Les limites de chaque capacité figurent dans [Limites honnêtes](#boundaries).
 
 <a id="quickstart"></a>
 ## Opérationnel en trois minutes
 
 ```bash
-# 1. Récupérer le paquet source et vérifier son SHA-256
+# 1. Récupérer le paquet source en un seul fichier et vérifier son SHA-256
 curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0/prism-engine-v3.5.0-source.txt
 curl -L -O https://github.com/Qianjinqie/prism-engine/releases/download/v3.5.0/SHA256SUMS.txt
-grep 'v3.5.0' SHA256SUMS.txt | sha256sum -c -
+grep 'v3.5.0-source.txt' SHA256SUMS.txt | sha256sum -c -
 
-# 2. Extraire le script de dépaquetage embarqué (Node 18+ seulement, sans npm install)
+# 2. Extraire le script de dépaquetage intégré (Node 18+ uniquement, pas de npm install)
 awk '/^UNPACK SCRIPT BEGIN$/{f=1;next} /^UNPACK SCRIPT END$/{f=0} f' \
   prism-engine-v3.5.0-source.txt > unpack.cjs
-node unpack.cjs                    # restaure l'arbre source
+node unpack.cjs                    # restaure 875 fichiers
 
-# 3. Compiler et lancer toute la suite de tests
-cargo test --workspace --release     # 5016 passed / 0 failed
+# 3. Compiler et lancer tous les tests
+cargo test --workspace --release     # 5016 réussis / 0 échoués
 
-# 4. Sans rien écrire, le regarder rendre
+# 4. N'écrire rien, regarder simplement le rendu
 cargo run -p prism-app --release     # scène de démonstration intégrée
 ```
 
-Le résultat est un workspace Cargo ordinaire (`src/` contient les crates) ; les commandes `cargo` suivantes se comportent comme dans tout projet Rust. La première compilation prend quelques minutes.
+On obtient un workspace Cargo ordinaire (30 crates sous `src/`) ; à partir de là, tout se comporte comme un projet Rust classique. La première compilation prend quelques minutes.
+
+> Chemin le plus court : sauter les étapes 1 et 2 et lancer simplement `cargo run -p prism-app --release` dans le dépôt complet de l'éditeur.
 
 <a id="one-scene"></a>
-## Un plan, un texte
+## Écrire une scène
 
-`.prism` est le langage de description de scènes du moteur. Voici un plan complet et rendable de trois secondes — sphère, matériau, caméra orbitale, lumière directionnelle, durée, étalonnage, spécification de sortie :
+`.prism` est le langage de description de scène du moteur. Voici une prise de trois secondes, complète et directement rendable : sphère, matériau, caméra orbitale, lumière directionnelle, durée, correction et spécification de sortie, le tout dans un fichier texte.
 
 ```prism
 scene "spin_red_ball" {
@@ -154,21 +182,20 @@ output {
 ```bash
 cargo run -p prism-app --release -- examples/spin_red_ball.prism          # séquence d'images
 cargo run -p prism-app --release -- render examples/w2d_showcase.prism \
-    --out out/demo.mp4                                                     # film fini en un appel
+    --out out/demo.mp4                                                     # film terminé en un appel
 ```
 
-Une première ligne `// prism-dsl 2` bascule sur le front-end V3.0 : forme fichier unique (actifs verrouillés par empreinte de contenu), `seed` et `finish` comme champs de première classe, tout paramètre pilotable dans le temps via des canaux nommés ; sans en-tête de version, ou avec `// prism-dsl 1`, le chemin v2 est conservé avec une sortie identique au bit près. `render` compile, évalue image par image et encode directement dans un conteneur, sans images intermédiaires sur disque. Les nœuds non pris en charge produisent une erreur explicite `R5xxx` au lieu d'être ignorés en silence.
+Une première ligne `// prism-dsl 2` active le frontend V3.0 : forme à fichier unique (ressources verrouillées par hash de contenu), `seed` et `finish` comme champs de première classe, tout paramètre pilotable dans le temps via des canaux nommés. Sans en-tête de version, ou avec `// prism-dsl 1`, la voie v2 est conservée avec une sortie identique octet pour octet. `render` compile, évalue image par image et encode directement dans un conteneur, sans images intermédiaires sur le disque. Les nœuds non pris en charge produisent une erreur `R5xxx` explicite et ne sont jamais ignorés silencieusement.
 
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/Qianjinqie/prism-engine@main/docs/assets/dsl-title.png" width="760" alt="Image de titre rendue depuis le DSL">
-  <br>
-  <sub>Image 10 de `examples/w2d_showcase.prism` : une sphère 3D, un calque de texte, un étalonnage et une piste de fondu partagent une même timeline.</sub>
+  <img src="https://cdn.jsdelivr.net/gh/Qianjinqie/prism-engine@main/docs/assets/dsl-title.png" width="760" alt="Image de titre rendue depuis DSL">
+  <sub>Image 10 de <code>examples/w2d_showcase.prism</code> : une sphère 3D, une couche de texte, une correction et une piste de fondu partagent une seule timeline.</sub>
 </p>
 
 <a id="rust-api"></a>
-## Ou simplement l'API Rust
+## Ou seulement l'API Rust
 
-Si vous préférez éviter le DSL, appelez directement la bibliothèque. Voici le squelette de l'image d'en-tête (la scène complète fait 190 lignes, voir [`docs/gallery/gallery.rs`](gallery/gallery.rs)) :
+Si vous préférez passer le DSL, appelez directement la bibliothèque. Voici le squelette de l'image principale ; la scène complète fait 190 lignes, voir [`docs/gallery/gallery.rs`](gallery/gallery.rs).
 
 ```rust
 use prism_core::node::EvalCtx;
@@ -192,147 +219,139 @@ let cam = Camera::new(
 let ctx = EvalCtx::new(20261028, 0, 0);
 let params = RenderParams::new(256, 10);  // 256 échantillons par pixel, jusqu'à 10 rebonds
 
-// Un pixel : scène, caméra, contexte d'échantillonnage, coordonnée, résolution, paramètres
+// Un pixel : scène, caméra, contexte d'échantillonnage, coordonnée du pixel, résolution, paramètres
 let color = render_pixel(&scene, &cam, &ctx, (640, 360), (1280, 720), &params);
 ```
 
-`render_pixel` est une fonction pure : scène, caméra, contexte d'échantillonnage et coordonnée de pixel en entrée ; RGB linéaire en sortie. À paramètres égaux, les bits sont identiques quel que soit le thread ou l'ordre d'appel — c'est pourquoi le rendu parallèle n'a besoin d'aucune synchronisation.
+`render_pixel` est une fonction pure : scène, caméra, contexte d'échantillonnage et coordonnée du pixel en entrée, RGB linéaire en sortie. Avec les mêmes paramètres, elle renvoie des bits identiques sur n'importe quel thread et dans n'importe quel ordre d'appel ; le rendu parallèle n'a donc besoin d'aucune synchronisation.
 
 <a id="internals"></a>
-## Des capacités qui ne tiennent pas dans la liste
+## Quelques points à préciser
 
-Ce ne sont pas des formats pris en charge, mais de l'infrastructure interne au moteur.
+Ces points relèvent de l'infrastructure interne du moteur, hors de la prise en charge des formats.
 
-### Audio : un noyau de DAW intégré
+### Pourquoi l'audio peut se brancher sur la même timeline
 
-La liste des capacités est sur la ligne **Son**. Ici, c'est son mode de fonctionnement, et pourquoi il peut pendre à la même timeline de rendu :
+Les capacités audio sont listées plus haut ; voici comment elles fonctionnent :
 
-- **Chaque fonction est une fonction pure de ses paramètres** : la même partition recalculée à n'importe quelle position de seek donne des échantillons identiques au bit près, sans dépendre de l'historique de lecture
-- **AudioReactive est cuit en fonction pure par image** : l'image N lit une fenêtre fixe, donc sauter des images, lire à l'envers ou découper en parallèle ne change pas le résultat
-- **Le mixage est de l'algèbre linéaire parallèle hors ligne** : sommation multipiste + fondus + limiteur de crête, sans machine à états cachée
+- **Chaque fonction est une fonction pure de ses paramètres** : la même partition recalculée à toute position de recherche donne des échantillons bit à bit identiques, sans dépendance de l'historique de lecture
+- **AudioReactive est cuit en une fonction pure par image** : l'image N lit une fenêtre fixe, donc sauter des images, lire à l'envers ou découper en parallèle ne change pas le résultat
+- **Le mixage est une algèbre linéaire parallèle hors ligne** : somme de pistes, fondus et limitation sûre des crêtes, sans automate à états caché
 
-> Limite : l'encodage AAC / mp3 n'est pas implémenté ici (histoire des brevets plus charge de travail) ; il passe par ffmpeg externe.
+> Limite : l'encodage AAC et mp3 n'est pas implémenté en interne (historique de brevets plus charge de travail) et passe par ffmpeg externe.
 
-### Un registre de noyaux définissables
+### Un registre de noyaux définissable
 
-Chaque type de nœud du moteur est une **solution particulière** d'un triplet « noyau + réseau + dual ». Des tiers (ou vous) peuvent enregistrer statiquement de nouvelles solutions avec `registry!`, **sans toucher au cœur du moteur** :
+Chaque type de nœud du moteur est une solution particulière d'un triplet noyau / réseau / dual. Des tiers peuvent enregistrer statiquement de nouvelles solutions avec `registry!` sans toucher au noyau du moteur :
 
-- Inclusion statique : la macro se développe dans le crate qui définit ; `inventory` et les proc-macros sont interdits pour garder zéro dépendance ;
-- L'enregistrement effectue une **vérification en trois questions** (forme du noyau / réseau / dual) ; une réponse incomplète est refusée avec une erreur en trois parties ;
-- Les solutions officielles et personnalisées partagent le même registre et sont indistinguables à l'exécution ;
-- Mathématiquement, cela correspond aux six stratégies d'inversion de l'équation d'opérateur `f = g + Kf` (exacte / stochastique / locale / régularisée / itérative / spectrale) : ajouter une capacité, c'est déclarer un triplet, pas corriger la boucle de rendu.
+- Inclusion statique : la macro se développe dans la crate qui la définit ; `inventory` et les proc-macros sont interdites, pour garder le nombre de dépendances à zéro
+- L'enregistrement effectue une vérification en trois questions (forme du noyau / réseau / dual) ; les réponses incomplètes sont rejetées avec une erreur en trois parties
+- Les solutions officielles et personnalisées partagent un seul registre et sont indiscernables à l'exécution
+- Mathématiquement, cela correspond aux six stratégies d'inversion de l'équation d'opérateur `f = g + Kf` (exacte, stochastique, locale, régularisée, itérative, spectrale). Ajouter une fonctionnalité revient à déclarer un triplet, pas à rapiécer la boucle de rendu
 
-### GPU : trois chemins, trois états
+### GPU : trois voies, trois états
 
 | Backend | État | Preuve |
 | --- | --- | --- |
-| **Vulkan** | Fonctionne réellement | Pipelines compute + ray tracing ; vérifiable sans GPU sur l'ICD logiciel lavapipe de Mesa ; la sortie de `render_scene` est **identique octet pour octet (0 différence)** à la référence CPU ; `is_available()` est un auto-contrôle compute ∧ render |
+| **Vulkan** | Fonctionne réellement | Pipelines compute et ray tracing ; vérifiable sans GPU sur l'ICD logiciel lavapipe de Mesa ; la sortie de `render_scene` est bit à bit identique (différence 0) à la référence CPU ; `is_available()` est une double autovérification compute et render. S'y ajoute un path tracer wavefront en cinq étapes (`render_wavefront_frame`, avec les noyaux generate / extend / connect / shade / accumulate) : 0 différence par pixel par rapport au megakernel sur l'ICD logiciel, 47,23 dB de PSNR entre 4 et 8 rebonds. La voie de production reste inchangée ; la branche WebGPU n'a pas été échantillonnée à l'exécution |
 | **Metal** | Code prêt (pas de backend Metal autonome, non activé), non vérifié sur matériel | Portage isomorphe terminé (actif historique), `is_available()` toujours false |
-| **WebGPU** | Code prêt (T1/T2/T3 verts), la surface prise en charge reste limitée à Chrome/Edge ; T3 passe 19/19 sur deux appareils (mêmes octets wasm) (aucun n'est de marque Chrome/Edge, donc le point de marque reste en attente) | Étude de faisabilité faite (4–6 jours-homme de portage), chemin de rendu dans T03 ; 19/19 sur appareils réels (4 environnements de navigateur / 2 appareils) |
+| **WebGPU** | Code prêt (T1/T2/T3 au vert), surface prise en charge encore limitée à Chrome et Edge ; T3 à 19/19 sur deux appareils avec le même wasm (aucun n'étant une marque Chrome ou Edge, le point de marque reste en attente) | Évaluation de faisabilité terminée (4 à 6 jours-homme de portage), voie de rendu atterrie en T03 ; 19/19 sur appareils réels dans 4 environnements de navigateur et 2 appareils |
 
 <a id="engineering"></a>
-## Faits d'ingénierie
+## Choix d'ingénierie
 
-Quelques habitudes d'ingénierie, prises en chemin — pas un manifeste :
+Quelques choix qui traversent le projet :
 
-- **Aucun code tiers** : les dépendances d'exécution et de test sont toutes des dépendances `path` internes ; pas de `build.rs`, pas de liaison native, pas de réseau à la compilation. La raison est simple : on n'en voulait pas. Le prix : chaque format, algorithme, police et codec est écrit ici.
-- **Sortie déterministe au bit près** : IDCT en virgule fixe, séquences d'échantillonnage fixes, un hachage de configuration à quatre dimensions ; même entrée, mêmes bits sur toute plateforme. C'est venu avec le rendu, ce n'était pas un objectif supplémentaire.
-- **Distribution en un seul fichier** : tout le code est fusionné en un texte UTF-8 et restauré par `node unpack.cjs`. Uniquement parce qu'envoyer et télécharger un seul fichier est plus pratique — rien de plus.
+- **Aucune dépendance de code tiers** : les dépendances d'exécution et de test sont toutes des dépendances `path` internes au dépôt, sans `build.rs`, sans édition de liens native et sans accès réseau à la compilation. Le coût : chaque format, algorithme, police et codec est écrit ici.
+- **Sortie déterministe bit à bit** : IDCT en virgule fixe, séquences d'échantillonnage fixes et un hash de configuration à quatre dimensions donnent des bits identiques sur toute plateforme pour la même entrée.
+- **Distribution en un seul fichier** : tout le code source est fusionné en un texte UTF-8 et restauré avec `node unpack.cjs`, afin qu'un seul fichier soit pratique à téléverser et télécharger.
 
-Comment le déterminisme est vérifié : clôture des signatures (changer un paramètre doit changer la clé de cache), points fixes d'octets (aller-retour USD / WAV, bitstream EXR contre l'OpenEXR officiel), aller-retour d'empaquetage (deux empaquetages donnent le même SHA-256 ; l'extraction compare chaque octet), valeurs d'or des tests (tolérance 1e-6, résidu mesuré 4,53e-7).
+Comment le déterminisme est vérifié : fermeture de signature (changer un paramètre doit changer la clé de cache), points fixes d'octets (aller-retour USD et WAV, EXR comparé octet pour octet à l'OpenEXR officiel), aller-retour d'emballage (emballer deux fois donne la même SHA-256, et déballer compare chaque fichier octet pour octet) et valeurs dorées de test (tolérance 1e-6, résidu mesuré 4,53e-7). La SHA-256 du paquet source v3.5.0 est `cb3ce4d8617ad21e0e3d74c464b025bdf3ef92ca4632573526bfc094d3ba52b0`.
 
 <a id="architecture"></a>
 ## Architecture
 
 ```mermaid
 flowchart LR
-    IN["Entrée<br/>PNG · JPEG · EXR · RAW<br/>GIF · APNG · WAV<br/>glTF · OBJ · USDA"] --> DSL["Composition<br/>prism-dsl<br/>graphe de nœuds · canaux · timeline"]
-    DSL --> RT["Évaluation<br/>raster 2D · lancer de rayons 3D<br/>physique · particules · art génératif"]
+    IN["Entrée<br/>PNG · JPEG · EXR · RAW<br/>GIF · APNG · WAV<br/>glTF · OBJ · USDA"] --> DSL["Composer<br/>prism-dsl<br/>graphe de nœuds · canaux · timeline"]
+    DSL --> RT["Évaluer<br/>raster 2D · path tracing 3D<br/>physique · particules · art génératif"]
     DSL --> AU["Audio<br/>prism-audio<br/>synthèse · arrangement · mixage"]
-    RT --> FX["Post<br/>étalonnage · bloom · débruitage · NPR"]
+    RT --> FX["Post<br/>correction · bloom · débruitage · NPR"]
     FX --> OUT["Livraison<br/>PRMV · ffmpeg · séquences EXR"]
     AU --> OUT
 ```
 
-30 crates, groupés par responsabilité :
+Les 30 crates, groupées par responsabilité :
 
 | Groupe | Crates |
 | --- | --- |
 | Noyau | `prism-core` · `prism-math` · `prism-bytes` · `prism-geometry` · `prism-noise` |
-| E/S médias | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
-| Rendu | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` |
+| E/S multimédia | `prism-io` · `prism-media` · `prism-mux` · `prism-audio` · `prism-texture` |
+| Rendu | `prism-render` · `prism-raster` · `prism-gpu` · `prism-postfx` · `prism-vector` · `prism-particles` · `prism-mathviz` · `prism-rt` |
 | Animation / génératif | `prism-anim` · `prism-genart` · `prism-aesthetic` · `prism-physics` |
 | Texte / UI | `prism-text` · `prism-code` · `prism-rt` · `prism-app` |
 | Avancé | `prism-ai` · `prism-dsl` · `prism-infra` · `prism-author` |
-| Sidecar (feature gate) | `prism-ffi-hwenc` |
+| Annexe (feature gate) | `prism-ffi-hwenc` |
 
-Structure après dépaquetage :
+Structure des répertoires après dépaquetage :
 
 | Chemin | Contenu |
 | --- | --- |
-| `src/` | Sources des 30 crates (nommées `crates/` dans le dépôt, réorganisées pour la distribution) |
-| dans le paquet `Compliance/` | Vérification zéro dépendance, avis tiers, registre des actifs |
-| `开发者指南.md` | Guide du développeur : démarrage / architecture / noyau mathématique / portes / extension |
-| `tools/` | Scripts de portes et de paquetage |
-| `examples/` | Exemples `.prism` et paquets de nœuds (lus par `include_str!` ; un fichier manquant casse la compilation) |
+| `src/` | Code des 30 crates (nommées `crates/` dans le dépôt, réorganisées pour la distribution) |
+| `Compliance/` dans le paquet | Vérification zéro dépendance, avis tiers, registre des actifs |
+| `开发者指南.md` | Guide développeur : prise en main / architecture / noyau mathématique / vérifications / extension |
+| `tools/` | Scripts de vérification et d'emballage |
+| `examples/` | Exemples `.prism` et paquets de nœuds (lus via `include_str!` ; un fichier manquant casse la compilation) |
 | `.github/workflows/` | Configuration CI |
 
-> Les documents de conception (`docs/设计/`) ne vivent que dans le dépôt complet de l'éditeur et ne sont pas distribués ; le crate de démonstration `prism-anim-demo` n'est pas empaqueté non plus.
+> Les documents de conception (`docs/设计/`) ne vivent que dans le dépôt complet de l'éditeur et ne sont pas distribués ; la crate de démonstration `prism-anim-demo` n'est pas non plus dans le paquet.
 
 <a id="build-test"></a>
-## Compiler, tester, portes
+## Compiler et vérifier
 
 ```bash
-cargo test --workspace --release      # 5016 passed / 0 failed / 0 ignored
+cargo test --workspace --release      # 5016 réussis / 0 échoués / 0 ignorés
 cargo xtest                           # alias équivalent
-cargo test -p prism-core --release    # test de fumée d'un crate
+cargo test -p prism-core --release    # test de fumée d'une seule crate
 
-node tools/ghost_guard.mjs --check    # défense écriture fantôme : G1 redéfinition / G2 sur-ensemble strict / G3 doc de premier niveau / G4 compilation
-node tools/hygiene_scan.mjs           # hygiène : liste chaque terme interne restant (fichier:ligne), exit 1 si touché
-node tools/compliance_check.mjs       # auto-contrôle de conformité : doit passer 9/9
-node tools/compliance_check.mjs --self-test  # preuve inverse : doit échouer, montrant que le critère discrimine
-node tools/pack_source_txt.mjs --verify      # aller-retour paquetage/dépaquetage, octet par octet
+node tools/ghost_guard.mjs --check    # défense contre les écritures fantômes : G1 redéfinition / G2 sur-ensemble strict / G3 doc de premier niveau / G4 compilation
+node tools/hygiene_scan.mjs           # hygiène : liste les termes internes restants et sort en 1 en cas de correspondance
+node tools/compliance_check.mjs       # autovérification de conformité : doit passer 9/9
+node tools/compliance_check.mjs --self-test  # contre-preuve : doit passer au rouge, prouvant que les critères discriminent
+node tools/pack_source_txt.mjs --verify      # emballer et déballer en aller-retour, octet pour octet
 ```
 
-- Suite complète : **5016 passed / 0 failed / 0 ignored**, 262 sections de tests, tous les cœurs (release).
-- La CI compte sept jobs : défense écriture fantôme, compilation + tests complets, compilation wasm32, vérification statique WGSL, interopérabilité de flux de bits avec l'OpenEXR officiel, contre-vérification sur hôte Node, taille du paquet + tendance de la première image.
-- Le scan d'hygiène a encore des occurrences : la couche documentaire distribuée est propre, le reste se trouve dans les commentaires de source et les fichiers propres au dépôt. Le script existe pour que le reste demeure **visible et corrigeable un par un**, pas pour prétendre que tout est propre.
+- Total : 5016 réussis / 0 échoués / 0 ignorés, 262 binaires de test, tous les cœurs en mode release.
+- La CI compte sept tâches : défense contre les écritures fantômes, compilation plus tous les tests, build wasm32, vérification statique WGSL, interopérabilité de flux d'octets avec l'OpenEXR officiel, contre-vérification avec hôte Node, et taille du paquet plus tendance du premier image.
+- Le scan d'hygiène a encore des correspondances : la couche de documentation distribuée est propre, le reste se trouve dans les commentaires source et les fichiers propres au dépôt. Le script garde les restes visibles et nettoyables un par un.
 
-### Portes anti-faux-vert
-
-Quatre scripts de porte sans dépendance (Node uniquement) : défense contre les écritures fantômes (avec auto-test inverse), scan d'hygiène open source, auto-contrôle de conformité (9/9 réussis plus 8/8 preuves que le critère échoue quand il doit), et vérification aller-retour du paquet. Une porte n'a que deux issues — réussite ou échec — et « ça a l'air bon » n'en fait pas partie. **Un faux vert est plus dangereux qu'un échec.**
+Quatre scripts de vérification sans dépendance (Node uniquement) : défense contre les écritures fantômes avec contre-autotest, scan d'hygiène open source, autovérification de conformité (9/9 réussis plus 8/8 contre-preuves) et vérification d'aller-retour d'emballage. Une vérification a deux résultats : passer ou échouer.
 
 <a id="boundaries"></a>
 ## Limites honnêtes
 
-| Limite | État | Issue | Preuve / point de rejet |
-| --- | --- | --- | --- |
-| DNG `Compression=1/7/8` (dont 32946 Deflate) | 1/7/8 pris en charge (dont 32946 Deflate) ; modèles d'appareils réels non validés par échantillon | Aucune conversion requise ; les échantillons de caméras réelles peuvent ajouter un golden (valeurs non prises en charge 6/34892/34712/52546 rejetées structurellement) | `raw.rs:3282,3287` (le lecteur répartit 1/7/8/32946) + `raw_dng_synth.rs:260` (le synthé prend en charge 1/7/8/32946) + 设计 §7.3 / Q10 (registre des appareils réels) |
-| mp3 / AAC / FLAC | Décodage via sonde ffmpeg externe ; encodage non implémenté en interne | Installer ffmpeg, ou rester en WAV | `README.md:213` (encodage AAC/mp3 non interne, via ffmpeg) |
-| Rastérisation de chemins vectoriels 2D sur GPU | Allumée : noyaux compute Vulkan SPIR-V et WebGPU/WGSL de même forme, identiques au bit près au scanline CPU | Aucune cuisson requise ; le masque pleine résolution par image utilise le GPU par défaut et replie sur le CPU sans périphérique | Appareil réel llvmpipe, 9 cas avec 0 octet différent et des répétitions identiques au bit près, écart maximal 1,79e-7 face à une référence f64 d'aire exacte ; un contrôle négatif modifiant un coefficient du noyau fait échouer le critère et prouve l'exécution GPU réelle. Les primitives courbes 3D gardent leur parcours GPU par pile et sont hors du cadre de cette ligne |
-| Metal | Code prêt (pas de backend Metal autonome, non activé) ; `is_available()` toujours false, non vérifié sur matériel | Brancher dès qu'un matériel Apple et une tâche de backend autonome sont disponibles | `prism-gpu/src/metal/mod.rs:9,192` (is_available toujours false) + `metal/render.rs:1` (non allumé) + 设计 §7.2 ligne Metal |
-| WebGPU | Code prêt (T1/T2/T3 verts), la surface prise en charge reste limitée à Chrome/Edge ; **19/19 sur 4 environnements de navigateur / 2 appareils / 2 builds** (dont Edge for Android 153), adaptateur matériel confirmé (`isFallbackAdapter=false`) ; **bureau non testé** | une exécution réelle sur Chrome/Edge de bureau suffit à clore (environ 5 minutes) | (conditionnellement faisable, Chrome/Edge d'abord) + 设计 §7.2 ligne WebGPU (19/19 sur appareil) |
-| Encodage matériel | Squelette de sonde pour trois plateformes, sans implémentation (prêt à lier en attente de C-2) | Remplir par plateforme cible | `prism-ffi-hwenc/src/lib.rs:14` (ne lie aucune bibliothèque plateforme) + 设计 §7.2 ligne 硬件编码 |
-| Accélération GPU | Enregistrée en attente de vérification : correction vérifiée seulement sur lavapipe ; accélération GPU réelle non mesurée, aucun nombre écrit (lavapipe est une pseudo-valeur) | Mesurer sur le matériel cible | `README.md:228` (ICD logiciel lavapipe, aucun GPU à vérifier) + 设计 §7.2 ligne GPU 加速比 (aucun nombre autorisé) |
-| Scan d'hygiène | Occurrences existantes dans les commentaires (C-3 retiré de cette version ; gate conservé) | Nettoyer une par une ; le script les suit | `README.md:299,307` (gate hygiene_scan, couche doc vidée) + C-3 retiré (设计 §6.2) |
+Ce qui suit n'est explicitement pas pris en charge aujourd'hui :
 
-Ce ne sont pas des points « plus tard ». Ils ne sont explicitement pas pris en charge aujourd'hui. Mieux ici que cachés dans une issue.
+- **Compression DNG** : `Compression=1/7/8` est pris en charge (y compris 32946 Deflate), mais les modèles d'appareils réels n'ont pas été validés par échantillons. Les valeurs 6, 34892, 34712 et 52546 sont rejetées de façon structurée.
+- **mp3 / AAC / FLAC** : le décodage passe par ffmpeg externe ; l'encodage n'est pas implanté en interne. Installez ffmpeg, ou restez sur WAV.
+- **Rastérisation de tracés vectoriels 2D sur GPU** : activée, avec des noyaux compute Vulkan SPIR-V et WebGPU/WGSL correspondants, identique octet pour octet au scanline CPU ; sans appareil, repli sur CPU. Les primitives courbes 3D conservent leur voie existante de parcours de pile GPU et sortent de ce périmètre.
+- **Metal** : code prêt, mais sans backend autonome et non activé ; `is_available()` toujours false et non vérifié sur matériel. Branchable dès qu'un matériel Apple et une tâche de backend autonome existent.
+- **WebGPU** : code prêt, mais la surface prise en charge reste Chrome et Edge ; 4 environnements de navigateur / 2 appareils / 2 versions d'artefact passent chacun 19/19, l'adaptateur matériel est confirmé (`isFallbackAdapter=false`) et le palier desktop n'est pas testé.
+- **Encodage matériel** : un squelette de sonde pour trois plateformes, sans implémentation.
+- **Accélération GPU** : exactitude vérifiée seulement sur lavapipe ; l'accélération GPU réelle n'est ni mesurée ni chiffrée, les chiffres de lavapipe étant des pseudo-valeurs.
+- **Scan d'hygiène** : les correspondances existantes dans les commentaires source sont nettoyées une par une, et le script les suit.
 
 <a id="compliance"></a>
-## Conformité
+## Conformité et licence
 
-Les dépendances de code tiers sont nulles, vérifiées par auto-contrôle :
+Les dépendances de code tiers sont nulles, confirmé par autovérification :
 
-- **C1 Zéro code tiers** : les dépendances d'exécution et de test sont des dépendances `path` internes ; pas de `build.rs`, pas de directive de liaison native ; `Cargo.lock` ne contient que des paquets du dépôt.
-- **C2 Registre d'actifs complet** : les cinq entrées d'actifs ont tous les champs de la table principale ; les polices sont distribuées sous SIL OFL 1.1 avec le texte intégral de la licence à côté de la police dans `src/prism-text/font_data/LICENSE`.
-- **C3 Avis tiers** : `Compliance/THIRD-PARTY-NOTICES.md` sépare explicitement « actifs de données ≠ dépendances de code ».
+- **C1 Aucun code tiers** : les dépendances d'exécution et de test sont toutes des dépendances `path` internes au dépôt ; pas de `build.rs`, pas de directives d'édition de liens natives ; `Cargo.lock` ne contient que des paquets de ce dépôt.
+- **C2 Registre des actifs complet** : les cinq entrées d'actifs ont leurs champs de table principale ; les polices sont distribuées sous SIL OFL 1.1, avec le texte de licence complet à côté de la police dans `src/prism-text/font_data/LICENSE`.
+- **C3 Avis tiers** : `Compliance/THIRD-PARTY-NOTICES.md` distingue explicitement les actifs de données des dépendances de code.
 
-<a id="license"></a>
-## Licence
+Apache License 2.0, voir [`LICENSE`](../LICENSE). En cas de redistribution, conservez les avis et le registre des actifs sous `Compliance/`.
 
-Apache License 2.0, voir [`LICENSE`](../LICENSE).
-
-Lors d'une redistribution, conservez les avis et le registre d'actifs sous `Compliance/`.
-
-<sub>L'image d'en-tête et la capture DSL ont été rendues par le moteur lui-même ; les paramètres figurent dans les légendes et dans [`docs/gallery/gallery.rs`](gallery/gallery.rs).</sub>
-
+<p align="center">
+  <sub>L'image principale et la capture DSL sont toutes deux rendues par le moteur lui-même ; les paramètres figurent dans les légendes et dans <a href="gallery/gallery.rs"><code>docs/gallery/gallery.rs</code></a>.</sub>
+</p>
